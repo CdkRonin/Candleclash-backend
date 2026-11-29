@@ -6,7 +6,12 @@ Una dirección con checksum firmaba un mensaje y el servidor verificaba
 otro distinto → 401 "Firma inválida". El frontend hoy manda minúsculas
 y no se ve afectado, pero cualquier cliente que mande la dirección con
 checksum (p. ej. otra wallet) no podía entrar. Arreglo: /nonce también
-pasa la dirección a minúsculas antes de armar el mensaje.
+pasa la dirección a minúsculas antes de armar los datos.
+
+Desde 2026-11-29 el login es EIP-712 (datos tipados): el chequeo es el
+mismo — los datos de /nonce deben llevar la dirección en minúsculas,
+igual que la reconstruye /login al verificar — pero la firma es sobre
+los datos tipados, no sobre texto plano.
 
 Para correr: PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest tests/test_login_checksum.py -q
 """
@@ -21,7 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import pytest
 from eth_account import Account
-from eth_account.messages import encode_defunct
+from eth_account.messages import encode_typed_data
 from mongomock_motor import AsyncMongoMockClient
 
 
@@ -61,15 +66,18 @@ def test_login_con_direccion_checksum(client):
     assert acct.address != acct.address.lower()
     assert acct.address.startswith("0x")
 
-    # El mensaje de /nonce ya debe llevar la dirección en minúsculas,
+    # Los datos de /nonce ya deben llevar la dirección en minúsculas,
     # igual que la reconstruye /login al verificar.
     r = client.get(f"/api/auth/nonce/{acct.address}")
     assert r.status_code == 200, r.text
     body = r.json()
-    assert acct.address.lower() in body["message"]
-    assert acct.address not in body["message"]
+    td = body["typedData"]
+    assert td["message"]["wallet"] == acct.address.lower()
+    assert td["message"]["wallet"] != acct.address
 
-    signed = acct.sign_message(encode_defunct(text=body["message"]))
+    enc = encode_typed_data(td["domain"], {"Login": td["types"]["Login"]},
+                            td["message"])
+    signed = acct.sign_message(enc)
     r = client.post("/api/auth/login", json={
         "wallet_address": acct.address,
         "signature": signed.signature.hex(),
