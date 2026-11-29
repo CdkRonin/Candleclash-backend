@@ -10,6 +10,7 @@ from services.rate_limit import wallet_rate_limit
 from services.tick_service import (
     apply_sale, apply_window_sale, ensure_tick_split,
 )
+from services.treasury_service import record_safe
 from database import get_db
 from config import (
     settings,
@@ -225,6 +226,8 @@ async def buy_nft(
         wallet, listing["seller_wallet"], listing["gladiator_id"],
         listing["price_usdt"], platform_fee, listing_id,
     )
+    # La comisión del 5% va a la tesorería (economía v2).
+    await record_safe(db, platform_fee, "market_fee", listing_id)
     return {"success": True, "paid": listing["price_usdt"], "platform_fee": platform_fee}
 
 
@@ -300,8 +303,9 @@ async def buy_tick(
 ):
     """Compra $TICK con USDT a precio fijo. El cobro es condicional
     (saldo >= importe): dos compras simultáneas no pueden gastar el
-    mismo USDT dos veces. El $TICK comprado va a `tick_bought`:
-    se vende libre, sin tope (ver services/tick_service.py)."""
+    mismo USDT dos veces. El $TICK comprado va a `tick_unlocked`
+    (sin candado): se vende libre, sin tope (ver
+    services/tick_service.py). El USDT gastado va a la tesorería."""
     if req.usdt_amount < 0.10:
         raise HTTPException(status_code=400, detail="Mínimo 0.10 USDT")
     db = get_db()
@@ -312,12 +316,14 @@ async def buy_tick(
          "usdt_balance": {"$gte": req.usdt_amount}},
         {"$inc": {"usdt_balance": -req.usdt_amount,
                   "tick_balance": tick_received,
+                  "tick_unlocked": tick_received,
                   "tick_bought": tick_received}},
     )
     if res.modified_count == 0:
         raise HTTPException(status_code=400, detail="Saldo USDT insuficiente")
+    await record_safe(db, round(req.usdt_amount, 2), "tick_buy", wallet)
     logger.info(
-        "market tick/buy wallet=%s usdt=%.2f tick=+%d (comprado)",
+        "market tick/buy wallet=%s usdt=%.2f tick=+%d (sin candado)",
         wallet, req.usdt_amount, tick_received,
     )
     return {"tick_received": tick_received, "usdt_spent": req.usdt_amount}
@@ -331,39 +337,42 @@ async def sell_tick(
 ):
     """Vende $TICK por USDT con fee del 20%.
 
-    El comprado se vende libre, sin tope. El ganado tiene tope diario
-    de 17/día como MURO DURO (decisión 2026-11-27): la venta normal
-    nunca pasa de él. La ventana mensual de 500 es un proceso aparte
-    (POST /api/market/tick/sell-window, ver services/tick_service.py).
-    Si el monto supera lo vendible con el tope diario, se rechaza
-    TODA la venta con 400 y el mensaje dice cuánto se puede vender
-    y que la ventana es un proceso aparte. El débito y el contador
-    del tope diario se actualizan en una sola operación atómica
-    (apply_sale). La respuesta trae window_remaining solo como dato
+    Economía v2 (2026-11-28): mínimo 20 $TICK por venta, SIN tope
+    diario de retiro. Se vende primero el sin candado (libre) y
+    luego el con candado. La ventana mensual de 500 es un proceso
+    aparte (POST /api/market/tick/sell-window, ver
+    services/tick_service.py). El débito se actualiza en una sola
+    operación atómica (apply_sale). El USDT pagado sale de la
+    tesorería. La respuesta trae window_remaining solo como dato
     informativo (la venta normal no la usa ni la toca)."""
-    if req.tick_amount < 10:
-        raise HTTPException(status_code=400, detail="Mínimo 10 $TICK")
+    if req.tick_amount < settings.TICK_MIN_SALE:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Mínimo {settings.TICK_MIN_SALE} $TICK")
     db = get_db()
     usdt_received = round(req.tick_amount * settings.TICK_SELL_RATE, 2)
     try:
         result = await apply_sale(db, wallet, req.tick_amount, usdt_received)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    await record_safe(db, -usdt_received, "tick_sell", wallet)
     logger.info(
         "market tick/sell wallet=%s tick=-%d usdt=+%.2f "
-        "(comprado=%d diario=%d)",
+        "(unlocked=%d locked=%d)",
         wallet, req.tick_amount, usdt_received,
-        result["from_bought"], result["from_earned_daily"],
+        result["from_unlocked"], result["from_locked"],
     )
     return {
         "usdt_received": usdt_received,
         "tick_sold": req.tick_amount,
-        "sold_from_bought": result["from_bought"],
-        "sold_from_earned_daily": result["from_earned_daily"],
-        "sold_from_earned_window": 0,
-        "earned_daily_remaining": result["earned_daily_remaining_after"],
+        "from_unlocked": result["from_unlocked"],
+        "from_locked": result["from_locked"],
+        "sold_from_unlocked": result["from_unlocked"],
+        "sold_from_locked": result["from_locked"],
         "window_remaining": result["window_remaining_after"],
         "tick_balance": result["tick_balance_after"],
+        "tick_locked": result["tick_locked_after"],
+        "tick_unlocked": result["tick_unlocked_after"],
     }
 
 
@@ -373,16 +382,19 @@ async def sell_tick_window(
     wallet: str = Depends(get_current_user),
     _limit=Depends(wallet_rate_limit(20, 60, "market")),
 ):
-    """Vende $TICK GANADO por USDT con fee del 20%, usando la
+    """Vende $TICK CON CANDADO por USDT con fee del 20%, usando la
     ventana mensual (proceso aparte, decisión 2026-11-27).
 
-    Solo vende ganado, hasta lo que queda de ventana (500/mes). El
-    comprado NO se vende aquí: se vende libre por la venta normal
-    (POST /api/market/tick/sell). No toca el tope diario. El débito
-    y el contador de la ventana se actualizan en una sola operación
-    atómica (apply_window_sale)."""
-    if req.tick_amount < 10:
-        raise HTTPException(status_code=400, detail="Mínimo 10 $TICK")
+    Solo vende con candado, hasta lo que queda de ventana (500/mes).
+    El sin candado NO se vende aquí: se vende libre por la venta
+    normal (POST /api/market/tick/sell). No toca ningún tope diario
+    (ya no existe). El débito y el contador de la ventana se
+    actualizan en una sola operación atómica (apply_window_sale).
+    El USDT pagado sale de la tesorería."""
+    if req.tick_amount < settings.TICK_WINDOW_MIN_SALE:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Mínimo {settings.TICK_WINDOW_MIN_SALE} $TICK")
     db = get_db()
     usdt_received = round(req.tick_amount * settings.TICK_SELL_RATE, 2)
     try:
@@ -390,6 +402,7 @@ async def sell_tick_window(
                                          usdt_received)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+    await record_safe(db, -usdt_received, "tick_sell_window", wallet)
     logger.info(
         "market tick/sell-window wallet=%s tick=-%d usdt=+%.2f "
         "(ventana=%d restante=%d)",
@@ -402,6 +415,8 @@ async def sell_tick_window(
         "sold_from_earned_window": result["from_earned_window"],
         "window_remaining": result["window_remaining_after"],
         "tick_balance": result["tick_balance_after"],
+        "tick_locked": result["tick_locked_after"],
+        "tick_unlocked": result["tick_unlocked_after"],
     }
 
 
@@ -432,8 +447,8 @@ async def claim_starter_pack(
     if not user:
         raise HTTPException(status_code=403, detail="Ya reclamaste el Paquete Recluta")
 
-    # El bonus de 100 $TICK es ganado (ver services/tick_service.py):
-    # se acredita a tick_earned, no a tick_bought.
+    # El bonus de 100 $TICK es CON CANDADO (ver services/tick_service.py):
+    # se acredita a tick_locked, no a tick_unlocked.
     user = await ensure_tick_split(db, wallet.lower(), user)
 
     created_ids = []
@@ -487,8 +502,13 @@ async def claim_starter_pack(
         await db.users.update_one(
             {"wallet_address": wallet.lower()},
             {"$inc": {"tick_balance": settings.PACK_RECLUTA_TICK_BONUS,
+                      "tick_locked": settings.PACK_RECLUTA_TICK_BONUS,
                       "tick_earned": settings.PACK_RECLUTA_TICK_BONUS}},
         )
+        # Si se cobró de verdad, los 15 USDT van a la tesorería
+        # (el reclamo beta gratis suma 0).
+        if charged_usdt > 0:
+            await record_safe(db, charged_usdt, "pack_recluta", wallet.lower())
     except Exception:
         # Si algo falló a mitad: devolver el reclamo para no dejar al
         # usuario marcado sin sus NFTs, y borrar los que sí se crearon.
