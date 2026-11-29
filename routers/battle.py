@@ -76,8 +76,9 @@ async def duel_start(
     de 3 bouts 1v1; cobra 10 $TICK al empezar (sin saldo responde
     400 y no se crea nada); si ganas recibes 18 $TICK SIN CANDADO,
     si empatas se te devuelven los 10 y si pierdes no recibes nada.
-    NO da XP. Con paid=false es práctica 1v1 con `gladiator_id`,
-    como hoy, SIN CAMBIO.
+    NO da XP. Con paid=false es práctica 1v1 con `gladiator_id`:
+    la victoria farmea 1 $TICK con candado dentro del mismo tope
+    diario compartido con la automática (corrección 2026-11-28).
     """
     try:
         return await start_duel(wallet, req.gladiator_id, paid=req.paid,
