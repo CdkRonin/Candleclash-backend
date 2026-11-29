@@ -25,6 +25,8 @@ import random
 import uuid
 from datetime import datetime
 
+from pymongo import ReturnDocument
+
 from models.gladiator import Gladiator
 from services.battle_service import (
     MAX_ROUNDS,
@@ -44,7 +46,7 @@ from services.tick_service import (
 from services.economy_v2 import farm_state_for_user, squad_winner
 from services.kill_switch import value_routes_enabled
 from services.money import tick_to_usdt_cents
-from services.treasury_service import record_safe
+from services.treasury_service import record_or_queue
 from services.coliseum_service import record_win
 from config import ability_for_race, settings
 from database import get_db
@@ -295,7 +297,10 @@ def _do_action(actor: dict, target: dict, action: str, rnd: int, log: list):
     elif kind == "extra_attack":
         _ability_entry(rnd, actor, log)
         _strike(actor, target, rnd, log)
-        if target["hp"] > 0:
+        if target["hp"] > 0 and actor["hp"] > 0:
+            # Segundo golpe solo si el atacante sigue vivo: el
+            # primero puede matarlo por reflejo (arreglo auditoría
+            # run-2, duel extra_attack).
             _strike(actor, target, rnd, log)
     else:
         raise ValueError(f"Habilidad desconocida: {kind}")
@@ -372,12 +377,15 @@ def _validate_action(st: dict, action: str):
 
 def _opponent_view(opp: Gladiator, p2_stats: dict) -> dict:
     """Vista pública de un rival del servidor (misma forma que
-    el campo `opponent` del duelo)."""
+    el campo `opponent` del duelo). Lleva los renacimientos para
+    que el rebuild del bout 2-3 no los pierda (arreglo auditoría
+    run-2, HIGH generate-opponent-ignores-rebirths)."""
     return {
         "race": opp.race,
         "lineage": opp.lineage,
         "rarity": opp.rarity,
         "level": opp.level,
+        "rebirths": opp.rebirths,
         "vida": p2_stats["vida"],
         "max_hp": p2_stats["vida"],
         "atq": p2_stats["atq_fisico"],
@@ -387,15 +395,27 @@ def _opponent_view(opp: Gladiator, p2_stats: dict) -> dict:
 
 
 async def _build_bout_fighters(db, player_token_id: str,
-                               rival_snapshot: dict, oracle_mults: dict):
+                               rival_snapshot: dict, oracle_mults: dict,
+                               wallet: str = None):
     """Estados de luchador para UN bout del escuadrón: el gladiador
     del jugador (releído de la BD) contra el rival guardado en el
     duelo (reconstruido desde su snapshot). Devuelve
-    (p1_state, p2_state)."""
-    nft_doc = await db.gladiators.find_one({
+    (p1_state, p2_state).
+
+    Revalida propiedad + nivel + listado en CADA bout (arreglo
+    auditoría run-2, HIGH squad-next-bout): antes solo se filtraba
+    por token_id + no quemado, así un miembro vendido entre bouts
+    peleaba con el NFT del comprador, y uno quemado dejaba el duelo
+    bloqueado con la entrada perdida."""
+    filt = {
         "token_id": player_token_id,
         "is_burned": False,
-    })
+        "is_listed": False,
+        "level": {"$gte": 10},
+    }
+    if wallet:
+        filt["owner_wallet"] = wallet.lower()
+    nft_doc = await db.gladiators.find_one(filt)
     if not nft_doc:
         raise ValueError("Gladiador del escuadrón no encontrado")
     p1_gladiator = Gladiator(**nft_doc)
@@ -407,6 +427,7 @@ async def _build_bout_fighters(db, player_token_id: str,
         lineage=rival_snapshot["lineage"],
         rarity=rival_snapshot["rarity"],
         level=rival_snapshot["level"],
+        rebirths=rival_snapshot.get("rebirths", 0),
     )
     p2_stats = rival.compute_stats(oracle_mults)
     return _fighter_state(p1_stats, True), _fighter_state(p2_stats, False)
@@ -426,6 +447,7 @@ async def _validate_squad(db, wallet: str, gladiator_ids: list) -> list:
         "token_id": {"$in": gladiator_ids},
         "owner_wallet": wallet.lower(),
         "is_burned": False,
+        "is_listed": False,
     }).to_list(length=5)
     if len(docs) != 3:
         raise ValueError(
@@ -484,6 +506,10 @@ async def start_duel(player_wallet: str, gladiator_id: str = None,
         })
         if not nft_doc:
             raise ValueError("Gladiador no encontrado o no te pertenece")
+        if nft_doc.get("is_listed"):
+            raise ValueError(
+                "El gladiador está en venta: retíralo del mercado "
+                "para pelear")
         squad_docs = [nft_doc]
 
     # Oponentes calibrados: uno por gladiador del jugador (en el
@@ -519,6 +545,13 @@ async def start_duel(player_wallet: str, gladiator_id: str = None,
     if paid:
         charged = await charge_tick(db, player_wallet.lower(), entry)
         if charged is None:
+            # Sin saldo para la entrada: devolver la energía ya
+            # cobrada (arreglo auditoría run-2, energy-lost: antes
+            # cada intento fallido costaba 1 energía).
+            await db.users.update_one(
+                {"wallet_address": player_wallet.lower()},
+                {"$inc": {"energy": 1}},
+            )
             raise ValueError(
                 f"Necesitas {entry} $TICK para entrar al duelo con entrada")
     post_state = compute_energy({
@@ -568,10 +601,15 @@ async def start_duel(player_wallet: str, gladiator_id: str = None,
     try:
         await db.duels.insert_one(duel)
     except Exception:
-        # No se pudo crear el duelo: devolver la entrada cobrada.
+        # No se pudo crear el duelo: devolver la entrada cobrada
+        # Y la energía (arreglo auditoría run-2, energy-lost).
         if charged is not None:
             await refund_tick(db, player_wallet.lower(),
                               charged["from_locked"], charged["from_unlocked"])
+        await db.users.update_one(
+            {"wallet_address": player_wallet.lower()},
+            {"$inc": {"energy": 1}},
+        )
         raise
     logger.info("duelo %s creado wallet=%s gladiador=%s pagado=%s escuadron=%s",
                 duel["duel_id"], player_wallet.lower(), gladiator_id, paid,
@@ -606,31 +644,60 @@ async def _apply_duel_rewards(db, duel: dict) -> dict:
     Cada victoria suma el punto del coliseo en el mismo paso que
     las recompensas, que corre una sola vez por duelo gracias a la
     concurrencia optimista de act_duel: el punto no se acredita
-    dos veces."""
+    dos veces.
+
+    Idempotencia (arreglo auditoría run-2, finished-before-rewards
+    + killswitch-entry-lost): la aplicación es reanudable. El
+    crédito $TICK/trofeos lleva un marcador por duel_id en el
+    usuario ($addToSet en la misma actualización atómica), el
+    farmeo y el XP quedan registrados en `rewards_state` del
+    duelo, y el documento de batalla se escribe una sola vez por
+    duel_id. Así una reanudación (tras un fallo transitorio o tras
+    volver el kill-switch a ON) nunca acredita dos veces.
+    Con el kill-switch OFF en un duelo pagado NO se mueve nada:
+    se devuelve el resumen con `deferred: True` y el llamador
+    marca `rewards_pending` para reanudar al volver a ON (patrón
+    'closing' del coliseo); la entrada ya no se pierde para
+    siempre."""
     wallet = duel["player_wallet"]
+    duel_id = duel["duel_id"]
     rewards = battle_rewards(duel["winner"])
     paid = duel.get("paid", False)
     squad = duel.get("squad")
-    # Kill-switch (arreglo auditoría 1): si la economía se pausó
-    # mientras el duelo estaba en curso, al terminar NO se acredita
-    # ningún premio ni se devuelve la entrada (el $TICK no se mueve
-    # mientras el switch está OFF); el duelo termina igual.
+    state = dict(duel.get("rewards_state") or {})
+    # Kill-switch (arreglo auditoría 1 + run-2 L3): si la economía
+    # se pausó mientras el duelo estaba en curso, un duelo pagado
+    # NO acredita premio ni devuelve la entrada todavía: se
+    # difiere y se reanuda al volver a ON. La práctica no mueve
+    # valor de pago, así que sigue su rama normal.
     value_on = value_routes_enabled()
     if paid and not value_on:
         logger.warning("duelo %s terminado con kill-switch OFF: "
-                       "premio no acreditado", duel["duel_id"])
+                       "premio/entrada pendientes de reanudación",
+                       duel_id)
+        return {
+            "tick_reward": 0,
+            "tick_locked_earned": 0,
+            "tick_unlocked": 0,
+            "farm_cap_today": 0,
+            "farm_earned_today": 0,
+            "xp_gained": 0,
+            "trophies_delta": rewards["trophies"],
+            "level_after": None,
+            "leveled_up": False,
+            "paid": True,
+            "entry_tick": duel.get("entry_tick", 0),
+            "prize_tick": 0,
+            "entry_refunded": 0,
+            "deferred": True,
+        }
     # Farmeo con candado (solo práctica; el duelo con entrada no
     # farmea: su premio es sin candado). Se rellena en la rama de
     # práctica; en duelo pagado queda en 0.
     farm_tick = 0
     farm_cap_today = 0
     farm_earned_today = 0
-    if paid and not value_on:
-        tick = 0
-        tick_unlocked = 0
-        entry_refunded = 0
-        xp_gained = 0
-    elif paid:
+    if paid:
         if duel["winner"] == "p1":
             tick = duel.get("prize_tick", settings.DUEL_WIN_PRIZE_TICK)
             tick_unlocked = tick
@@ -658,7 +725,13 @@ async def _apply_duel_rewards(db, duel: dict) -> dict:
         tick_unlocked = 0
         entry_refunded = 0
         xp_gained = rewards["xp"]
-        if duel["winner"] == "p1":
+        if state.get("farm_tick") is not None:
+            # Reanudación: el farmeo ya se acreditó en el intento
+            # anterior; se reutilizan sus valores registrados.
+            farm_tick = state["farm_tick"]
+            farm_cap_today = state.get("farm_cap_today", 0)
+            farm_earned_today = state.get("farm_earned_today", 0)
+        elif duel["winner"] == "p1":
             await ensure_tick_split(db, wallet)
             user_doc = await db.users.find_one(
                 {"wallet_address": wallet})
@@ -671,9 +744,27 @@ async def _apply_duel_rewards(db, duel: dict) -> dict:
             farm_credited, farm_earned_today = await try_credit_farm_win(
                 db, wallet, farm_cap_today)
             farm_tick = 1 if farm_credited else 0
+            # Registrar el resultado en el duelo ANTES de seguir:
+            # si algo falla después, la reanudación no vuelve a
+            # acreditar el farmeo.
+            await db.duels.update_one(
+                {"duel_id": duel_id},
+                {"$set": {
+                    "rewards_state.farm_tick": farm_tick,
+                    "rewards_state.farm_cap_today": farm_cap_today,
+                    "rewards_state.farm_earned_today": farm_earned_today,
+                }},
+            )
+            state["farm_tick"] = farm_tick
+            state["farm_cap_today"] = farm_cap_today
+            state["farm_earned_today"] = farm_earned_today
     # El premio del duelo pagado es SIN CANDADO; la devolución
     # del empate va a los cubos de los que salió. La práctica no
     # da $TICK (economía v2: tope diario de farmeo).
+    # El crédito es idempotente por duel_id: el filtro exige que
+    # este duelo no se haya acreditado antes y el $addToSet lo
+    # marca en la MISMA actualización atómica, así una reanudación
+    # no vuelve a acreditar $TICK ni trofeos.
     await ensure_tick_split(db, wallet)
     refund_locked = (
         duel.get("entry_from_locked", duel.get("entry_from_earned", 0))
@@ -681,8 +772,9 @@ async def _apply_duel_rewards(db, duel: dict) -> dict:
     refund_unlocked = (
         duel.get("entry_from_unlocked", duel.get("entry_from_bought", 0))
         if entry_refunded else 0)
-    await db.users.update_one(
-        {"wallet_address": wallet},
+    credited = await db.users.update_one(
+        {"wallet_address": wallet,
+         "duel_rewards_applied": {"$ne": duel_id}},
         {"$inc": {
             "tick_balance": tick + entry_refunded,
             "tick_unlocked": tick_unlocked + refund_unlocked,
@@ -692,8 +784,12 @@ async def _apply_duel_rewards(db, duel: dict) -> dict:
             "trophies": rewards["trophies"],
             "wins": rewards["wins"],
             "losses": rewards["losses"],
-        }},
+        },
+         "$addToSet": {"duel_rewards_applied": duel_id}},
     )
+    if credited.modified_count == 0:
+        logger.info("duelo %s: recompensas ya aplicadas antes; "
+                    "no se vuelve a acreditar", duel_id)
     # Piso de trofeos en 0 (arreglo 2026-11-26): segunda actualización
     # porque $inc y $max no pueden tocar el mismo campo en una sola.
     await db.users.update_one(
@@ -702,43 +798,98 @@ async def _apply_duel_rewards(db, duel: dict) -> dict:
     )
     # Comisión de la casa a la tesorería (solo duelos pagados con
     # ganador; en empate no hay bote y no se cobra nada; con el
-    # kill-switch OFF no se mueve nada).
-    if paid and value_on and duel["winner"] in ("p1", "p2"):
-        await record_safe(db, DUEL_HOUSE_CENTS, "duel_house", duel["duel_id"])
+    # kill-switch OFF no se mueve nada). Una sola vez por duelo.
+    if (paid and value_on and duel["winner"] in ("p1", "p2")
+            and not state.get("house_recorded")):
+        await record_or_queue(db, DUEL_HOUSE_CENTS, "duel_house", duel_id)
+        await db.duels.update_one(
+            {"duel_id": duel_id},
+            {"$set": {"rewards_state.house_recorded": True}},
+        )
+        state["house_recorded"] = True
     # Punto de coliseo: solo victorias en duelos CON ENTRADA y con
-    # la economía activa.
-    if paid and value_on and duel["winner"] == "p1":
+    # la economía activa. Una sola vez por duelo.
+    if (paid and value_on and duel["winner"] == "p1"
+            and not state.get("coliseum_point_recorded")):
         try:
-            await record_win(db, wallet)
+            if await record_win(db, wallet):
+                await db.duels.update_one(
+                    {"duel_id": duel_id},
+                    {"$set": {"rewards_state.coliseum_point_recorded": True}},
+                )
+                state["coliseum_point_recorded"] = True
         except Exception as e:
             logger.warning("duelo: no se pudo sumar el punto del "
                            "coliseo wallet=%s: %s", wallet, e)
     # XP del gladiador (solo duelos de práctica): releyendo sus
     # valores justo antes (igual que en run_battle, para no pisar
-    # una forja simultánea).
+    # una forja simultánea). Con reintento (arreglo auditoría
+    # run-2, duel-xp-write: antes el resultado del update se
+    # descartaba y el XP se perdía en silencio afirmando que se
+    # había aplicado; ahora se reintenta 3 veces y, si no se
+    # aplica, el resumen dice xp_gained 0 — nunca un XP falso).
     new_level = None
     new_xp = None
-    fresh = None
+    level_before = None
     if not paid:
-        fresh = await db.gladiators.find_one({
-            "token_id": duel["gladiator_id"],
-            "owner_wallet": wallet,
-            "is_burned": False,
-        })
-        if fresh:
-            new_xp = fresh["xp"] + xp_gained
-            new_level = fresh["level"]
-            while new_level < 50 and new_xp >= int(80 * (new_level ** 1.35)):
-                new_xp -= int(80 * (new_level ** 1.35))
-                new_level += 1
-            await db.gladiators.update_one(
-                {"token_id": duel["gladiator_id"],
-                 "owner_wallet": wallet,
-                 "is_burned": False,
-                 "level": fresh["level"], "xp": fresh["xp"]},
-                {"$set": {"xp": new_xp, "level": new_level,
-                          "updated_at": datetime.utcnow()}},
-            )
+        if state.get("xp_applied"):
+            # Reanudación: el XP ya se acreditó en el intento
+            # anterior; se reutilizan sus valores registrados.
+            new_level = state.get("level_after")
+            new_xp = state.get("xp_after")
+            xp_gained = state.get("xp_gained", xp_gained)
+            level_before = state.get("level_before")
+        else:
+            fresh = await db.gladiators.find_one({
+                "token_id": duel["gladiator_id"],
+                "owner_wallet": wallet,
+                "is_burned": False,
+            })
+            if fresh:
+                from services.economy_v2 import add_xp
+                level_before = fresh["level"]
+                xp_applied = False
+                for _attempt in range(3):
+                    new_level, new_xp = add_xp(
+                        fresh["level"], fresh["xp"], xp_gained)
+                    res = await db.gladiators.update_one(
+                        {"token_id": duel["gladiator_id"],
+                         "owner_wallet": wallet,
+                         "is_burned": False,
+                         "level": fresh["level"], "xp": fresh["xp"]},
+                        {"$set": {"xp": new_xp, "level": new_level,
+                                  "updated_at": datetime.utcnow()}},
+                    )
+                    if res.modified_count == 1:
+                        xp_applied = True
+                        break
+                    fresh = await db.gladiators.find_one({
+                        "token_id": duel["gladiator_id"],
+                        "owner_wallet": wallet,
+                        "is_burned": False,
+                    })
+                    if not fresh:
+                        break
+                if xp_applied:
+                    await db.duels.update_one(
+                        {"duel_id": duel_id},
+                        {"$set": {
+                            "rewards_state.xp_applied": True,
+                            "rewards_state.level_after": new_level,
+                            "rewards_state.xp_after": new_xp,
+                            "rewards_state.xp_gained": xp_gained,
+                            "rewards_state.level_before": level_before,
+                        }},
+                    )
+                else:
+                    logger.warning(
+                        "duelo %s: no se pudo aplicar el XP al "
+                        "gladiador %s tras 3 intentos; se devuelve "
+                        "xp_gained 0", duel_id, duel["gladiator_id"],
+                    )
+                    xp_gained = 0
+                    new_level = fresh["level"] if fresh else None
+                    new_xp = fresh["xp"] if fresh else None
     summary = {
         # tick_reward es el $TICK neto acreditado: en duelo pagado es
         # el premio (18, sin candado) o la devolución del empate (10);
@@ -753,36 +904,42 @@ async def _apply_duel_rewards(db, duel: dict) -> dict:
         "xp_gained": xp_gained,
         "trophies_delta": rewards["trophies"],
         "level_after": new_level,
-        "leveled_up": new_level is not None and new_level > fresh["level"]
-        if fresh else False,
+        "leveled_up": (new_level is not None and level_before is not None
+                       and new_level > level_before),
         "paid": paid,
         "entry_tick": duel.get("entry_tick", 0),
         "prize_tick": tick if paid and duel["winner"] == "p1" else 0,
         "entry_refunded": entry_refunded,
+        "deferred": False,
     }
-    try:
-        await db.battles.insert_one({
-            "player_wallet": wallet,
-            "gladiator_id": duel.get("gladiator_id") or (
-                squad["player_ids"][0] if squad else None),
-            "gladiator_ids": squad["player_ids"] if squad else None,
-            "squad_bouts": squad["bouts"] if squad else None,
-            "opponent_race": duel["opponent"]["race"],
-            "opponent_lineage": duel["opponent"]["lineage"],
-            "opponent_rarity": duel["opponent"]["rarity"],
-            "mode": "duel",
-            "result": {"winner": duel["winner"]},
-            "log": duel["log"],
-            "tick_reward": tick + entry_refunded + farm_tick,
-            "tick_locked_earned": farm_tick,
-            "farm_cap_today": farm_cap_today,
-            "farm_earned_today": farm_earned_today,
-            "xp_gained": xp_gained,
-            "level_after": new_level,
-            "timestamp": datetime.utcnow(),
-        })
-    except Exception as e:
-        logger.warning("duelo: no se pudo guardar el documento: %s", e)
+    # El documento de batalla se escribe una sola vez por duel_id
+    # (una reanudación no duplica el historial ni el progreso de
+    # la misión diaria).
+    if not await db.battles.find_one({"duel_id": duel_id}):
+        try:
+            await db.battles.insert_one({
+                "duel_id": duel_id,
+                "player_wallet": wallet,
+                "gladiator_id": duel.get("gladiator_id") or (
+                    squad["player_ids"][0] if squad else None),
+                "gladiator_ids": squad["player_ids"] if squad else None,
+                "squad_bouts": squad["bouts"] if squad else None,
+                "opponent_race": duel["opponent"]["race"],
+                "opponent_lineage": duel["opponent"]["lineage"],
+                "opponent_rarity": duel["opponent"]["rarity"],
+                "mode": "duel",
+                "result": {"winner": duel["winner"]},
+                "log": duel["log"],
+                "tick_reward": tick + entry_refunded + farm_tick,
+                "tick_locked_earned": farm_tick,
+                "farm_cap_today": farm_cap_today,
+                "farm_earned_today": farm_earned_today,
+                "xp_gained": xp_gained,
+                "level_after": new_level,
+                "timestamp": datetime.utcnow(),
+            })
+        except Exception as e:
+            logger.warning("duelo: no se pudo guardar el documento: %s", e)
     return summary
 
 
@@ -817,7 +974,8 @@ async def _advance_squad_bout(db, duel: dict):
     next_bout = squad["bouts"][idx + 1]
     p1_state, p2_state = await _build_bout_fighters(
         db, next_bout["player_id"],
-        squad["rivals"][idx + 1], oracle_mults)
+        squad["rivals"][idx + 1], oracle_mults,
+        wallet=duel["player_wallet"])
     duel["p1"] = p1_state
     duel["p2"] = p2_state
     duel["opponent"] = squad["rivals"][idx + 1]
@@ -849,7 +1007,11 @@ async def act_duel(player_wallet: str, duel_id: str, action: str) -> dict:
         raise ValueError(f"Acción inválida: {action}")
 
     current_round = duel["round"]
-    _validate_action(duel["p1"], action)
+    # Sin pre-validación aquí (arreglo auditoría run-2, cooldown
+    # off-by-one): resolve_round decrementa el enfriamiento y
+    # re-valida con el estado post-decremento, el mismo que usa el
+    # rival. Validar antes rechazaba la habilidad con cd==1 aunque
+    # esa misma ronda quedara lista.
     round_log = resolve_round(duel, action)
 
     squad = duel.get("squad")
@@ -857,7 +1019,23 @@ async def act_duel(player_wallet: str, duel_id: str, action: str) -> dict:
         # El bout terminó: marcar sus entradas de log con el bout.
         for entry in round_log:
             entry["bout"] = squad["bout_index"]
-        await _advance_squad_bout(db, duel)
+        try:
+            await _advance_squad_bout(db, duel)
+        except ValueError as e:
+            # El siguiente bout no se puede armar (el miembro fue
+            # vendido, quemado o bajó de Nv10 entre bouts): el duelo
+            # termina por ABANDONO con victoria del rival. La
+            # entrada NO se devuelve: el jugador movió su propio
+            # gladiador a mitad de duelo. El resultado del bout ya
+            # está registrado en memoria y se persiste abajo con el
+            # resto del estado (arreglo auditoría run-2, HIGH
+            # squad-next-bout: antes la excepción descartaba el
+            # resultado y el duelo quedaba bloqueado para siempre).
+            logger.warning("duelo %s: bout %d no se puede armar "
+                           "(%s); forfeit", duel_id,
+                           squad["bout_index"], e)
+            duel["status"] = "finished"
+            duel["winner"] = "p2"
 
     update = {
         "p1": duel["p1"],
@@ -883,21 +1061,96 @@ async def act_duel(player_wallet: str, duel_id: str, action: str) -> dict:
     # Las recompensas se aplican DESPUÉS de ganar la actualización
     # optimista: si dos actos simultáneos pelean por la misma ronda,
     # solo uno aplica y el otro no acredita nada dos veces.
+    # Si la aplicación falla o se difiere (kill-switch OFF), el
+    # duelo NO queda colgado: se marca rewards_pending y se reanuda
+    # en get_duel (arreglo auditoría run-2, finished-before-rewards).
     if duel["status"] == "finished":
-        rewards = await _apply_duel_rewards(db, duel)
-        await db.duels.update_one(
-            {"duel_id": duel_id,
-             "player_wallet": player_wallet.lower()},
-            {"$set": {"rewards": rewards}},
-        )
+        rewards, _pending = await _apply_duel_rewards_safe(db, duel)
         duel["rewards"] = rewards
     out = public_duel(duel, round_log)
     out["rival_action"] = duel.get("last_rival_action")
     return out
 
 
+async def _apply_duel_rewards_safe(db, duel: dict) -> tuple:
+    """Aplica las recompensas de un duelo terminado sin dejarlo
+    colgado: si _apply_duel_rewards lanza (fallo transitorio) el
+    duelo queda con rewards_pending=True para reanudarlo en
+    get_duel; si se difiere (kill-switch OFF en duelo pagado),
+    también queda pendiente hasta volver a ON. Devuelve
+    (rewards, pending). Nunca lanza."""
+    duel_id = duel["duel_id"]
+    try:
+        rewards = await _apply_duel_rewards(db, duel)
+    except Exception as e:
+        logger.error("duelo %s: no se pudieron aplicar las "
+                     "recompensas (%s); quedan pendientes",
+                     duel_id, e)
+        await db.duels.update_one(
+            {"duel_id": duel_id},
+            {"$set": {"rewards_pending": True}},
+        )
+        return None, True
+    if rewards.get("deferred"):
+        await db.duels.update_one(
+            {"duel_id": duel_id},
+            {"$set": {"rewards": rewards, "rewards_pending": True}},
+        )
+        return rewards, True
+    await db.duels.update_one(
+        {"duel_id": duel_id},
+        {"$set": {"rewards": rewards, "rewards_pending": False}},
+    )
+    return rewards, False
+
+
+async def _resume_duel_rewards(db, duel: dict):
+    """Reanuda las recompensas pendientes de un duelo terminado
+    (fallo transitorio o kill-switch OFF al terminar). Reclama la
+    reanudación con CAS (solo un proceso aplica) y vuelve a llamar
+    a _apply_duel_rewards, que es idempotente por duel_id.
+    Devuelve el resumen o None si no se pudo (sigue pendiente)."""
+    duel_id = duel["duel_id"]
+    claimed = await db.duels.find_one_and_update(
+        {"duel_id": duel_id,
+         "$or": [{"rewards_pending": True}, {"rewards": None}]},
+        {"$set": {"rewards_pending": False,
+                  "rewards_resuming_at": datetime.utcnow()}},
+        return_document=ReturnDocument.AFTER,
+    )
+    if not claimed:
+        return duel.get("rewards")
+    fresh = await db.duels.find_one({"duel_id": duel_id})
+    if not fresh or fresh.get("status") != "finished":
+        return duel.get("rewards")
+    try:
+        rewards = await _apply_duel_rewards(db, fresh)
+    except Exception as e:
+        logger.error("duelo %s: la reanudación de recompensas falló "
+                     "(%s); sigue pendiente", duel_id, e)
+        await db.duels.update_one(
+            {"duel_id": duel_id},
+            {"$set": {"rewards_pending": True}},
+        )
+        return None
+    if rewards.get("deferred"):
+        await db.duels.update_one(
+            {"duel_id": duel_id},
+            {"$set": {"rewards": rewards, "rewards_pending": True}},
+        )
+        return rewards
+    await db.duels.update_one(
+        {"duel_id": duel_id},
+        {"$set": {"rewards": rewards, "rewards_pending": False}},
+    )
+    return rewards
+
+
 async def get_duel(player_wallet: str, duel_id: str) -> dict:
-    """Estado actual de un duelo del jugador (para reconectar)."""
+    """Estado actual de un duelo del jugador (para reconectar).
+    Si el duelo terminó con las recompensas pendientes (fallo
+    transitorio o kill-switch OFF), intenta reanudarlas al leer
+    (mismo patrón perezoso que el cierre del coliseo)."""
     db = get_db()
     duel = await db.duels.find_one({
         "duel_id": duel_id,
@@ -905,6 +1158,13 @@ async def get_duel(player_wallet: str, duel_id: str) -> dict:
     })
     if not duel:
         raise ValueError("Duelo no encontrado")
+    if (duel.get("status") == "finished"
+            and (duel.get("rewards_pending")
+                 or duel.get("rewards") is None)):
+        resumed = await _resume_duel_rewards(db, duel)
+        if resumed is not None:
+            duel["rewards"] = resumed
+            duel["rewards_pending"] = False
     out = public_duel(duel, [])
     out["log"] = duel["log"]
     return out
