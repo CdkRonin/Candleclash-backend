@@ -17,3 +17,11 @@ jobs:
       - run: pip install -r requirements.txt
       - run: python -m compileall -q .
       - run: SECRET_KEY=ci-dummy-secret-key-for-import-check MONGODB_URL=mongodb://localhost:27017/candleclash python -c "import main; print('import ok')"
+      # Arreglo auditoría 2 (2026-11-29): la CI corre la suite de
+      # tests con pytest. pytest y mongomock-motor son solo para
+      # desarrollo (no están en requirements.txt). El plugin web3
+      # roto se desactiva con PYTEST_DISABLE_PLUGIN_AUTOLOAD=1;
+      # pytest sale con código != 0 si un test falla, así que la
+      # CI falla con él.
+      - run: pip install pytest mongomock-motor
+      - run: PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest tests/ -q
