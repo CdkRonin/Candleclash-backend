@@ -103,12 +103,16 @@ class ClaimRequest(BaseModel):
 
 async def _pick_gladiator(db, wallet: str, gladiator_id: Optional[str]):
     """Gladiador que recibe el XP: el indicado (debe pertenecer al
-    usuario y no estar quemado) o el activo de menor nivel."""
+    usuario, no estar quemado ni listado) o el activo de menor nivel.
+    Un gladiador listado no recibe XP (arreglo auditoría run-2,
+    snapshot-freeze): está en venta y su estado no debe moverse por
+    debajo del anuncio."""
     if gladiator_id:
         doc = await db.gladiators.find_one({
             "token_id": gladiator_id,
             "owner_wallet": wallet,
             "is_burned": False,
+            "is_listed": False,
         })
         if not doc:
             raise HTTPException(
@@ -116,7 +120,7 @@ async def _pick_gladiator(db, wallet: str, gladiator_id: Optional[str]):
                 detail="Gladiador no encontrado o no te pertenece")
         return doc
     doc = await db.gladiators.find_one(
-        {"owner_wallet": wallet, "is_burned": False},
+        {"owner_wallet": wallet, "is_burned": False, "is_listed": False},
         sort=[("level", 1), ("created_at", 1)],
     )
     if not doc:
