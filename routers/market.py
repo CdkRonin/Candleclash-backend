@@ -200,6 +200,19 @@ async def buy_nft(
         await _rollback_listing()
         raise HTTPException(status_code=400, detail="No puedes comprar tu propio NFT")
 
+    # El NFT no puede estar quemado: la forja ya no quema listados
+    # (ver routers/forge.py), pero si un anuncio viejo apunta a un
+    # NFT quemado, no se cobra nada y se cancela el anuncio.
+    glad = await db.gladiators.find_one({"token_id": listing["gladiator_id"]})
+    if not glad or glad.get("is_burned"):
+        await db.market_listings.update_one(
+            {"_id": oid},
+            {"$set": {"status": "cancelled",
+                      "cancelled_at": datetime.utcnow()}},
+        )
+        raise HTTPException(
+            status_code=410, detail="El NFT ya no está disponible")
+
     price_cents = _listing_price_cents(listing)
     platform_fee_cents = fee_cents(price_cents)
     seller_receives_cents = price_cents - platform_fee_cents
@@ -229,7 +242,8 @@ async def buy_nft(
     # 4) Transferir el NFT (revalidando vendedor y listado).
     moved = await db.gladiators.update_one(
         {"token_id": listing["gladiator_id"],
-         "owner_wallet": listing["seller_wallet"], "is_listed": True},
+         "owner_wallet": listing["seller_wallet"], "is_listed": True,
+         "is_burned": False},
         {"$set": {"owner_wallet": wallet, "is_listed": False}},
     )
     if moved.modified_count == 0:
