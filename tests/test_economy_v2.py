@@ -66,7 +66,7 @@ def make_user(wallet="0xabc", locked=0, unlocked=0, **extra):
         "best_box_tier": None,
         "free_recruits_claimed": False,
         "free_mints_used": 0,
-        "usdt_balance": 0.0,
+        "usdt_balance": 0,  # centavos enteros (3B)
         "energy": 10,
         "energy_updated_at": datetime.utcnow(),
         "trophies": 0,
@@ -241,24 +241,24 @@ def test_plan_window_sale_sobre_locked():
 
 def test_apply_sale_100_locked_de_una_vez(db):
     run(db.users.insert_one(make_user(locked=100, unlocked=0)))
-    res = run(apply_sale(db, "0xabc", 100, 8.0))
+    res = run(apply_sale(db, "0xabc", 100, 800))  # 100 $TICK = 800 centavos
     assert res["from_locked"] == 100
     assert res["from_unlocked"] == 0
     user = run(db.users.find_one({"wallet_address": "0xabc"}))
     assert user["tick_balance"] == 0
     assert user["tick_locked"] == 0
-    assert user["usdt_balance"] == 8.0
+    assert user["usdt_balance"] == 800  # centavos enteros
 
 
 def test_apply_sale_minimo_20(db):
     run(db.users.insert_one(make_user(locked=100, unlocked=0)))
     with pytest.raises(ValueError, match="Mínimo"):
-        run(apply_sale(db, "0xabc", 19, 1.52))
+        run(apply_sale(db, "0xabc", 19, 152))
 
 
 def test_apply_sale_orden_unlocked_primero(db):
     run(db.users.insert_one(make_user(locked=100, unlocked=30)))
-    res = run(apply_sale(db, "0xabc", 50, 4.0))
+    res = run(apply_sale(db, "0xabc", 50, 400))  # 50 $TICK = 400 centavos
     assert res["from_unlocked"] == 30
     assert res["from_locked"] == 20
     user = run(db.users.find_one({"wallet_address": "0xabc"}))
@@ -268,7 +268,7 @@ def test_apply_sale_orden_unlocked_primero(db):
 
 def test_apply_window_sale(db):
     run(db.users.insert_one(make_user(locked=600, unlocked=50)))
-    res = run(apply_window_sale(db, "0xabc", 100, 8.0))
+    res = run(apply_window_sale(db, "0xabc", 100, 800))
     assert res["from_earned_window"] == 100
     assert res["window_remaining_after"] == 400
     user = run(db.users.find_one({"wallet_address": "0xabc"}))
@@ -276,7 +276,7 @@ def test_apply_window_sale(db):
     assert user["tick_unlocked"] == 50  # La ventana no toca el sin candado
     assert user["tick_window_used"] == 100
     with pytest.raises(ValueError):
-        run(apply_window_sale(db, "0xabc", 500, 40.0))
+        run(apply_window_sale(db, "0xabc", 500, 4000))
 
 
 def test_charge_tick_gasta_primero_locked(db):
@@ -340,15 +340,15 @@ def test_farm_win_tope_cero_no_acredita(db):
 # ── Con Mongo en memoria: tesorería ─────────────────────────────────────────
 
 def test_treasury_record_y_status(db):
-    assert run(record(db, 50.0, "tick_buy", "0xabc")) == 50.0
-    assert run(record(db, -10.0, "tick_sell", "0xabc")) == 40.0
+    assert run(record(db, 5000, "tick_buy", "0xabc")) == 5000  # centavos
+    assert run(record(db, -1000, "tick_sell", "0xabc")) == 4000
     status = run(get_status(db))
     assert status["usdt_balance"] == 40.0
     assert status["health"] == "low"  # 40 <= 100
     assert status["funding_target_usdt"] == 8000
     assert status["monthly_in_usdt"] == 50.0
     assert status["monthly_out_usdt"] == 10.0
-    assert run(record(db, 100.0, "tick_buy", "0xabc")) == 140.0
+    assert run(record(db, 10000, "tick_buy", "0xabc")) == 14000
     assert run(get_status(db))["health"] == "ok"
 
 
