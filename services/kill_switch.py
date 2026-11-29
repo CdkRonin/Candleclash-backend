@@ -16,6 +16,7 @@ Rutas cubiertas (ni una más, ni una menos):
 - POST /api/market/list, /buy/{listing_id}, DELETE /listings/{id}
 - POST /api/market/boxes/buy
 - POST /api/market/packs/recluta
+- POST /api/forge/ascend, /feed, /rebirth
 - POST /api/battle/duel/start con paid=true (duelo con entrada)
 - POST /api/battle/coliseum/enter
 - Cierre del coliseo: con OFF no se acreditan premios ni la
