@@ -8,7 +8,7 @@ import jwt
 import secrets
 from datetime import datetime, timedelta
 from eth_account import Account
-from eth_account.messages import encode_defunct
+from eth_account.messages import encode_typed_data
 from database import get_db
 from config import settings
 
@@ -18,12 +18,67 @@ def generate_nonce() -> str:
     return secrets.token_hex(16)
 
 
-# Dominio que se muestra en el mensaje de firma. MetaMask (vía Blockaid)
-# marca como sospechosas las firmas de dominios nuevos sin contexto, así
-# que el mensaje debe dejar claro QUÉ se está firmando: solo un login,
-# gratis y sin mover fondos. El nonce es lo que se verifica; el resto del
-# texto es contexto legible para el usuario.
-SIGN_MESSAGE_DOMAIN = "candleclash.vercel.app"
+# EIP-712 (arreglo auditoría 2026-11-29): el login ya NO usa EIP-191
+# (personal_sign sobre texto plano). En EIP-191 el dominio era solo
+# texto dentro del mensaje y el servidor solo recuperaba la dirección:
+# una firma cosechada en una página clonada era aceptada, porque nada
+# ataba la firma al origen. Con EIP-712 la firma es sobre datos
+# tipados: el dominio (nombre, versión, chainId) y el campo `uri`
+# quedan dentro del hash firmado, MetaMask muestra el dominio y los
+# campos de forma estructurada, y una firma hecha para otro dominio,
+# otra cadena u otro uri NO verifica aquí. El login sigue siendo
+# gratuito y sin mover fondos: solo autentica, no autoriza txs.
+# verifyingContract se añade cuando se despliegue el contrato real;
+# sin contrato, el dominio (nombre+versión+chainId) y el uri ya atan
+# la firma a esta app y a Polygon.
+LOGIN_DOMAIN_NAME = "CandleClash"
+LOGIN_DOMAIN_VERSION = "1"
+LOGIN_URI = "https://candleclash.vercel.app"
+
+LOGIN_TYPES = {
+    "Login": [
+        {"name": "wallet", "type": "address"},
+        {"name": "nonce", "type": "string"},
+        {"name": "issuedAt", "type": "string"},
+        {"name": "uri", "type": "string"},
+    ],
+}
+
+
+def login_domain() -> dict:
+    """Dominio EIP-712 del login (nombre, versión, chainId)."""
+    return {
+        "name": LOGIN_DOMAIN_NAME,
+        "version": LOGIN_DOMAIN_VERSION,
+        "chainId": settings.EIP712_CHAIN_ID,
+    }
+
+
+def build_login_typed_data(wallet_address: str, nonce: str,
+                           issued_at: str) -> dict:
+    """Datos tipados EIP-712 exactos que firma el usuario con MetaMask
+    (eth_signTypedData_v4). Los usan tanto /nonce (para entregarlos al
+    frontend) como verify_signature (para reconstruirlos): ambos deben
+    coincidir byte a byte. issued_at es la hora UTC en que se emitió
+    el nonce; la firma caduca a los LOGIN_MESSAGE_MAX_AGE_MINUTES."""
+    return {
+        "types": {
+            "EIP712Domain": [
+                {"name": "name", "type": "string"},
+                {"name": "version", "type": "string"},
+                {"name": "chainId", "type": "uint256"},
+            ],
+            "Login": LOGIN_TYPES["Login"],
+        },
+        "primaryType": "Login",
+        "domain": login_domain(),
+        "message": {
+            "wallet": wallet_address,
+            "nonce": nonce,
+            "issuedAt": issued_at,
+            "uri": LOGIN_URI,
+        },
+    }
 
 
 def login_message_issued_at() -> str:
@@ -47,32 +102,21 @@ def is_login_message_fresh(issued_at) -> bool:
         minutes=settings.LOGIN_MESSAGE_MAX_AGE_MINUTES)
 
 
-def build_login_message(wallet_address: str, nonce: str, issued_at: str) -> str:
-    """Mensaje exacto que firma el usuario con MetaMask (EIP-191).
-    Lo usan tanto /nonce (para mostrarlo) como verify_signature
-    (para reconstruirlo): ambos deben coincidir byte a byte.
-    issued_at es la hora UTC en que se emitió el nonce; el mensaje
-    caduca a los LOGIN_MESSAGE_MAX_AGE_MINUTES."""
-    return (
-        "CandleClash — Inicio de sesión\n"
-        f"Dominio: {SIGN_MESSAGE_DOMAIN}\n"
-        "Esta firma es gratuita: no mueve fondos ni autoriza transacciones.\n"
-        f"Nonce: {nonce}\n"
-        f"Dirección: {wallet_address}\n"
-        f"Emitido (UTC): {issued_at}"
-    )
-
-
 def verify_signature(wallet_address: str, nonce: str, signature: str,
                      issued_at: str) -> bool:
     """
-    Verifica que la firma corresponde al wallet_address.
-    El usuario firmó el mensaje con MetaMask (EIP-191).
+    Verifica que la firma EIP-712 corresponde al wallet_address.
+    El usuario firmó los datos tipados con MetaMask
+    (eth_signTypedData_v4). Una firma hecha para otro dominio, otra
+    cadena u otro uri no verifica: el dominio y el uri están dentro
+    del hash firmado. Las firmas EIP-191 viejas ya NO se aceptan.
     """
-    message = build_login_message(wallet_address, nonce, issued_at)
-    message_hash = encode_defunct(text=message)
+    typed_data = build_login_typed_data(wallet_address, nonce, issued_at)
+    encoded = encode_typed_data(
+        typed_data["domain"], {"Login": LOGIN_TYPES["Login"]},
+        typed_data["message"])
     try:
-        recovered = Account.recover_message(message_hash, signature=signature)
+        recovered = Account.recover_message(encoded, signature=signature)
         return recovered.lower() == wallet_address.lower()
     except Exception:
         return False
