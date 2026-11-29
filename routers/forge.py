@@ -167,12 +167,19 @@ async def ascend(
             status_code=400, detail="El gladiador principal cambió de estado"
         )
 
-    # 3) Cobrar al final: si no hay saldo, deshacer todo.
+    # 3) Cobrar al final: si no hay saldo, deshacer todo. El
+    # rollback de la rareza es CONDICIONAL (arreglo auditoría
+    # run-2, forge-rollback): solo revierte si el principal sigue
+    # en la rareza nueva (nadie lo tocó después); antes el $set era
+    # incondicional y podía pisar un ascenso posterior legítimo.
     if not await _charge_tick(db, wallet, settings.FORGE_ASCEND_COST):
         await _unburn(db, burned)
         await db.gladiators.update_one(
-            {"token_id": req.main_id},
-            {"$set": {"rarity": main["rarity"]}},
+            {"token_id": req.main_id, "owner_wallet": wallet,
+             "is_burned": False, "is_listed": False,
+             "rarity": next_rarity},
+            {"$set": {"rarity": main["rarity"],
+                      "updated_at": datetime.utcnow()}},
         )
         raise HTTPException(
             status_code=400,
@@ -333,13 +340,18 @@ async def rebirth(
             status_code=400, detail="El gladiador principal cambió de estado"
         )
 
-    # 3) Cobrar al final; si no hay saldo, deshacer todo.
+    # 3) Cobrar al final; si no hay saldo, deshacer todo. El
+    # rollback es CONDICIONAL (ver ascend): solo revierte si el
+    # principal sigue en Lv1 con los renacimientos nuevos.
     if not await _charge_tick(db, wallet, settings.REBIRTH_COST):
         await _unburn(db, [req.sacrifice_id])
         await db.gladiators.update_one(
-            {"token_id": req.main_id},
+            {"token_id": req.main_id, "owner_wallet": wallet,
+             "is_burned": False, "is_listed": False,
+             "level": 1, "rebirths": new_rebirths},
             {"$set": {"level": 50, "xp": main["xp"],
-                      "rebirths": main.get("rebirths", 0)}},
+                      "rebirths": main.get("rebirths", 0),
+                      "updated_at": datetime.utcnow()}},
         )
         raise HTTPException(
             status_code=400,
