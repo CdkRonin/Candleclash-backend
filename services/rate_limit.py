@@ -31,6 +31,11 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 _bearer = HTTPBearer(auto_error=False)
 
 _buckets: dict[str, deque] = {}
+# Tope de cubos en memoria (arreglo auditoría run-2,
+# rate-limit-buckets-unbounded): sin tope, cada wallet/IP nueva
+# creaba un cubo que nunca se borraba (los timestamps viejos solo
+# se limpiaban al reutilizar LA MISMA clave).
+_MAX_BUCKETS = 5000
 
 
 def _client_ip(request: Request) -> str:
@@ -40,19 +45,44 @@ def _client_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
+def _sweep_stale_buckets(now: float, window_seconds: int):
+    """Borra cubos cuyo timestamp más reciente ya expiró; si aún
+    quedan demasiados (todos activos), expulsa los más viejos
+    primero. Expulsar un cubo activo le regala al usuario una
+    ventana limpia: es el precio de acotar la memoria sin Redis.
+    Solo se llama cuando el dict supera el tope."""
+    stale = [k for k, b in _buckets.items()
+             if not b or b[-1] <= now - window_seconds]
+    for k in stale:
+        _buckets.pop(k, None)
+    if len(_buckets) > _MAX_BUCKETS:
+        oldest = sorted(
+            _buckets.items(),
+            key=lambda kv: kv[1][-1] if kv[1] else 0,
+        )
+        for k, _b in oldest[:len(_buckets) - _MAX_BUCKETS]:
+            _buckets.pop(k, None)
+
+
 def allow(key: str, limit: int, window_seconds: int) -> bool:
     """True si la petición cabe en la ventana; False si supera el límite."""
     now = time.monotonic()
-    bucket = _buckets.setdefault(key, deque())
+    bucket = _buckets.get(key)
+    if bucket is None:
+        bucket = deque()
+        _buckets[key] = bucket
     while bucket and bucket[0] <= now - window_seconds:
         bucket.popleft()
+    if not bucket:
+        # Sin entradas vivas: el cubo se recrea limpio en vez de
+        # dejar un deque con timestamps muertos.
+        bucket = deque()
+        _buckets[key] = bucket
     if len(bucket) >= limit:
         return False
     bucket.append(now)
-    # Limpieza perezosa: borra cubos vacíos para no crecer sin fin.
-    if len(_buckets) > 10000:
-        for k in [k for k, b in _buckets.items() if not b]:
-            del _buckets[k]
+    if len(_buckets) > _MAX_BUCKETS:
+        _sweep_stale_buckets(now, window_seconds)
     return True
 
 
@@ -99,9 +129,16 @@ def wallet_rate_limit(limit: int, window_seconds: int, scope: str):
 
 def wallet_ip_rate_limit(limit: int, window_seconds: int, scope: str):
     """Dependencia FastAPI: límite por wallet+IP (nonce: el wallet viene
-    en la ruta y aún no hay sesión)."""
+    en la ruta y aún no hay sesión). La wallet se valida ANTES de
+    crear el cubo (arreglo auditoría run-2): una cadena inválida no
+    debe crear entradas en el diccionario ni llegar a la BD."""
 
     async def _dep(request: Request, wallet_address: str):
+        from services.auth_service import is_valid_wallet
+
+        if not is_valid_wallet(wallet_address):
+            raise HTTPException(
+                status_code=400, detail="Dirección de wallet inválida")
         key = f"{scope}:{wallet_address.lower()}:{_client_ip(request)}"
         if not allow(key, limit, window_seconds):
             raise _too_many()
