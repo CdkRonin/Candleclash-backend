@@ -5,6 +5,7 @@ import uuid
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
 from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError
 from routers.auth import get_current_user
 from services.kill_switch import require_value_routes
 from services.money import (
@@ -20,7 +21,7 @@ from services.rate_limit import wallet_rate_limit
 from services.tick_service import (
     apply_sale, apply_window_sale, ensure_tick_split,
 )
-from services.treasury_service import record_safe
+from services.treasury_service import record_or_queue
 from database import get_db
 from config import (
     settings,
@@ -44,6 +45,44 @@ class ListingCreate(BaseModel):
 
 class BuyTick(BaseModel):
     usdt_amount: float    # Dólares en el borde; dentro se guarda en centavos
+    idempotency_key: str | None = None  # Opcional: reintento seguro
+
+
+async def _claim_tick_buy_intent(db, wallet: str, idempotency_key: str):
+    """Reclama un intento de compra de $TICK (mismo protocolo que
+    las cajas: índice único (wallet, idempotency_key); devuelve None
+    si es el primer intento, o el documento guardado si la clave ya
+    se usó). Arreglo auditoría run-2, LOW tick-buy-no-idempotency:
+    antes un reintento de red cobraba el USDT dos veces."""
+    try:
+        await db.tick_buy_idempotency.insert_one({
+            "wallet_address": wallet,
+            "idempotency_key": idempotency_key,
+            "status": "processing",
+            "result": None,
+            "created_at": datetime.utcnow(),
+        })
+        return None
+    except DuplicateKeyError:
+        return await db.tick_buy_idempotency.find_one({
+            "wallet_address": wallet,
+            "idempotency_key": idempotency_key,
+        })
+
+
+async def _complete_tick_buy_intent(db, wallet: str, idempotency_key: str,
+                                    result: dict):
+    await db.tick_buy_idempotency.update_one(
+        {"wallet_address": wallet, "idempotency_key": idempotency_key},
+        {"$set": {"status": "completed", "result": result}},
+    )
+
+
+async def _drop_tick_buy_intent(db, wallet: str, idempotency_key: str):
+    """Borra el intento fallido para que el cliente pueda reintentar
+    con la misma clave."""
+    await db.tick_buy_idempotency.delete_one({
+        "wallet_address": wallet, "idempotency_key": idempotency_key})
 
 
 class SellTick(BaseModel):
@@ -84,8 +123,16 @@ async def get_listings():
         for k in ("created_at", "updated_at"):
             if hasattr(snap.get(k), "isoformat"):
                 snap[k] = snap[k].isoformat()
+        # Los computed_stats se calculan del documento VIVO cuando
+        # existe (arreglo auditoría run-2, stale-snapshot): el
+        # snapshot es del momento de listar y puede haber quedado
+        # viejo (forja posterior, etc.); la ficha muestra los stats
+        # reales del NFT que se compra, no los de hace días.
+        live = await db.gladiators.find_one(
+            {"token_id": d["gladiator_id"]})
+        source = live if live else snap
         try:
-            g = Gladiator(**{k: v for k, v in snap.items() if k in Gladiator.model_fields})
+            g = Gladiator(**{k: v for k, v in source.items() if k in Gladiator.model_fields})
             snap["computed_stats"] = g.compute_stats(oracle_mults)
         except Exception:
             snap["computed_stats"] = None
@@ -127,6 +174,20 @@ async def list_nft(
     if not nft:
         raise HTTPException(status_code=404, detail="NFT no encontrado o ya listado")
 
+    # Un gladiador en duelo táctico activo no se puede listar
+    # (arreglo auditoría run-2, snapshot-freeze): venderlo a mitad
+    # de duelo dejaría al duelo sin luchador y la entrada perdida.
+    active_duel = await db.duels.find_one({
+        "player_wallet": wallet,
+        "status": "active",
+        "$or": [{"gladiator_id": req.gladiator_id},
+                {"gladiator_ids": req.gladiator_id}],
+    })
+    if active_duel:
+        raise HTTPException(
+            status_code=400,
+            detail="El gladiador está en un duelo activo")
+
     marked = await db.gladiators.update_one(
         {"token_id": req.gladiator_id, "owner_wallet": wallet,
          "is_burned": False, "is_listed": False},
@@ -144,7 +205,18 @@ async def list_nft(
         "status":       "active",
         "created_at":   datetime.utcnow(),
     }
-    result = await db.market_listings.insert_one(listing)
+    try:
+        result = await db.market_listings.insert_one(listing)
+    except Exception:
+        # El anuncio no se creó: desmarcar el NFT para que no quede
+        # listado sin anuncio (arreglo auditoría run-2, M16).
+        await db.gladiators.update_one(
+            {"token_id": req.gladiator_id, "owner_wallet": wallet,
+             "is_listed": True},
+            {"$set": {"is_listed": False}},
+        )
+        raise HTTPException(
+            status_code=500, detail="No se pudo publicar el anuncio")
     logger.info(
         "market list wallet=%s gladiador=%s precio=%.2f USDT listing=%s",
         wallet, req.gladiator_id, cents_to_dollars(price_cents),
@@ -223,6 +295,29 @@ async def buy_nft(
     await ensure_usdt_cents(db, wallet)
     await ensure_usdt_cents(db, listing["seller_wallet"])
 
+    # Validar el saldo del vendedor ANTES de cobrar al comprador
+    # (arreglo auditoría run-2, market-buy-nft-seller-payment):
+    # un saldo no numérico (str/dict) haría fallar el $inc del pago
+    # DESPUÉS de cobrar, dejando al comprador sin NFT y sin dinero.
+    # Se normaliza a 0 con aviso (un saldo corrupto nunca se
+    # interpreta como dinero).
+    seller_doc = await db.users.find_one(
+        {"wallet_address": listing["seller_wallet"]})
+    if not seller_doc:
+        await _rollback_listing()
+        raise HTTPException(
+            status_code=500, detail="No se pudo completar la compra")
+    seller_balance = seller_doc.get("usdt_balance")
+    if not isinstance(seller_balance, int) or isinstance(seller_balance, bool):
+        logger.warning(
+            "market buy: saldo USDT del vendedor %s no numérico "
+            "(%r); se normaliza a 0",
+            listing["seller_wallet"], seller_balance)
+        await db.users.update_one(
+            {"wallet_address": listing["seller_wallet"]},
+            {"$set": {"usdt_balance": 0}},
+        )
+
     # 2) Cobrar al comprador (solo si el saldo cubre).
     charged = await db.users.update_one(
         {"wallet_address": wallet,
@@ -233,36 +328,43 @@ async def buy_nft(
         await _rollback_listing()
         raise HTTPException(status_code=400, detail="Saldo USDT insuficiente")
 
-    # 3) Pagar al vendedor.
-    await db.users.update_one(
-        {"wallet_address": listing["seller_wallet"]},
-        {"$inc": {"usdt_balance": seller_receives_cents}},
-    )
-
-    # 4) Transferir el NFT (revalidando vendedor y listado).
-    moved = await db.gladiators.update_one(
-        {"token_id": listing["gladiator_id"],
-         "owner_wallet": listing["seller_wallet"], "is_listed": True,
-         "is_burned": False},
-        {"$set": {"owner_wallet": wallet, "is_listed": False}},
-    )
-    if moved.modified_count == 0:
-        # No debería pasar (el anuncio estaba activo), pero si pasa:
-        # reembolsar al comprador, quitar el pago al vendedor y
-        # devolver el anuncio a activo.
+    # 3) Pagar al vendedor y 4) transferir el NFT, con compensación:
+    # si algo falla aquí, se reembolsa al comprador, se revierte el
+    # pago al vendedor (best-effort) y el anuncio vuelve a activo.
+    # Antes el pago al vendedor no comprobaba modified_count y un
+    # fallo del $inc dejaba al comprador cobrado sin NFT.
+    seller_paid = False
+    try:
+        paid = await db.users.update_one(
+            {"wallet_address": listing["seller_wallet"]},
+            {"$inc": {"usdt_balance": seller_receives_cents}},
+        )
+        if paid.modified_count == 0:
+            raise RuntimeError("no se pudo pagar al vendedor")
+        seller_paid = True
+        moved = await db.gladiators.update_one(
+            {"token_id": listing["gladiator_id"],
+             "owner_wallet": listing["seller_wallet"], "is_listed": True,
+             "is_burned": False},
+            {"$set": {"owner_wallet": wallet, "is_listed": False}},
+        )
+        if moved.modified_count == 0:
+            raise RuntimeError("no se pudo transferir el NFT")
+    except Exception as e:
         logger.error(
-            "market buy: no se pudo transferir el NFT %s tras cobrar; "
-            "revirtiendo compra listing=%s", listing["gladiator_id"],
-            listing_id,
+            "market buy: falló el pago/transferencia del NFT %s "
+            "tras cobrar; revirtiendo compra listing=%s (%s)",
+            listing["gladiator_id"], listing_id, e,
         )
         await db.users.update_one(
             {"wallet_address": wallet},
             {"$inc": {"usdt_balance": price_cents}},
         )
-        await db.users.update_one(
-            {"wallet_address": listing["seller_wallet"]},
-            {"$inc": {"usdt_balance": -seller_receives_cents}},
-        )
+        if seller_paid:
+            await db.users.update_one(
+                {"wallet_address": listing["seller_wallet"]},
+                {"$inc": {"usdt_balance": -seller_receives_cents}},
+            )
         await _rollback_listing()
         raise HTTPException(
             status_code=500, detail="No se pudo completar la compra"
@@ -276,7 +378,7 @@ async def buy_nft(
         cents_to_dollars(platform_fee_cents), listing_id,
     )
     # La comisión del 5% va a la tesorería (economía v2).
-    await record_safe(db, platform_fee_cents, "market_fee", listing_id)
+    await record_or_queue(db, platform_fee_cents, "market_fee", listing_id)
     return {"success": True, "paid": cents_to_dollars(price_cents),
             "platform_fee": cents_to_dollars(platform_fee_cents)}
 
@@ -358,11 +460,21 @@ async def buy_tick(
     mismo USDT dos veces. El $TICK comprado va a `tick_unlocked`
     (sin candado): se vende libre, sin tope (ver
     services/tick_service.py). El USDT gastado va a la tesorería.
-    Tasa sin tocar: 1 USDT = 10 $TICK (10 centavos = 1 $TICK)."""
+    Tasa sin tocar: 1 USDT = 10 $TICK (10 centavos = 1 $TICK).
+    Con idempotency_key, un reintento del mismo intento devuelve el
+    resultado guardado sin cobrar dos veces."""
     usdt_cents = dollars_to_cents(req.usdt_amount)
     if usdt_cents < 10:
         raise HTTPException(status_code=400, detail="Mínimo 0.10 USDT")
     db = get_db()
+    if req.idempotency_key:
+        prior = await _claim_tick_buy_intent(db, wallet, req.idempotency_key)
+        if prior is not None:
+            if prior.get("status") == "completed" and prior.get("result"):
+                return prior["result"]
+            raise HTTPException(
+                status_code=409,
+                detail="Esa compra ya está en curso, reintenta en un momento")
     tick_received = usdt_cents_to_tick(usdt_cents)
     await ensure_tick_split(db, wallet)
     await ensure_usdt_cents(db, wallet)
@@ -375,14 +487,19 @@ async def buy_tick(
                   "tick_bought": tick_received}},
     )
     if res.modified_count == 0:
+        if req.idempotency_key:
+            await _drop_tick_buy_intent(db, wallet, req.idempotency_key)
         raise HTTPException(status_code=400, detail="Saldo USDT insuficiente")
-    await record_safe(db, usdt_cents, "tick_buy", wallet)
+    await record_or_queue(db, usdt_cents, "tick_buy", wallet)
     logger.info(
         "market tick/buy wallet=%s usdt=%.2f tick=+%d (sin candado)",
         wallet, cents_to_dollars(usdt_cents), tick_received,
     )
-    return {"tick_received": tick_received,
-            "usdt_spent": cents_to_dollars(usdt_cents)}
+    result = {"tick_received": tick_received,
+              "usdt_spent": cents_to_dollars(usdt_cents)}
+    if req.idempotency_key:
+        await _complete_tick_buy_intent(db, wallet, req.idempotency_key, result)
+    return result
 
 
 @router.post("/tick/sell")
@@ -413,7 +530,7 @@ async def sell_tick(
         result = await apply_sale(db, wallet, req.tick_amount, usdt_cents)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    await record_safe(db, -usdt_cents, "tick_sell", wallet)
+    await record_or_queue(db, -usdt_cents, "tick_sell", wallet)
     logger.info(
         "market tick/sell wallet=%s tick=-%d usdt=+%.2f "
         "(unlocked=%d locked=%d)",
@@ -461,7 +578,7 @@ async def sell_tick_window(
                                          usdt_cents)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    await record_safe(db, -usdt_cents, "tick_sell_window", wallet)
+    await record_or_queue(db, -usdt_cents, "tick_sell_window", wallet)
     logger.info(
         "market tick/sell-window wallet=%s tick=-%d usdt=+%.2f "
         "(ventana=%d restante=%d)",
@@ -572,16 +689,28 @@ async def claim_starter_pack(
             doc.pop("_id", None)  # insert_one añade _id (ObjectId); no se serializa
             gladiators.append({**doc, "computed_stats": g.compute_stats(oracle_mults)})
 
+        # El bono de 100 $TICK del pack beta (sin cobro) queda
+        # marcado como tick_beta_locked: NO se puede vender por
+        # USDT hasta que la cuenta tenga un depósito (arreglo
+        # auditoría run-2, HIGH pack-recluta-sybil: sin esto una
+        # wallet fresca farmeaba 100 $TICK vendibles + 5 NFTs por
+        # $0). El pack NO deja de ser gratis: el $TICK se gasta
+        # igual dentro del juego (cajas, forja, entradas); solo el
+        # retiro a USDT espera al primer depósito. Cuando el pack
+        # se cobra (con depósitos), el bono es TICK normal.
+        beta_inc = ({"tick_beta_locked": settings.PACK_RECLUTA_TICK_BONUS}
+                    if charged_cents == 0 else {})
         await db.users.update_one(
             {"wallet_address": wallet.lower()},
             {"$inc": {"tick_balance": settings.PACK_RECLUTA_TICK_BONUS,
                       "tick_locked": settings.PACK_RECLUTA_TICK_BONUS,
-                      "tick_earned": settings.PACK_RECLUTA_TICK_BONUS}},
+                      "tick_earned": settings.PACK_RECLUTA_TICK_BONUS,
+                      **beta_inc}},
         )
         # Si se cobró de verdad, los 15 USDT van a la tesorería
         # (el reclamo beta gratis suma 0).
         if charged_cents > 0:
-            await record_safe(db, charged_cents, "pack_recluta", wallet.lower())
+            await record_or_queue(db, charged_cents, "pack_recluta", wallet.lower())
     except Exception:
         # Si algo falló a mitad: devolver el reclamo para no dejar al
         # usuario marcado sin sus NFTs, borrar los que sí se crearon
