@@ -36,6 +36,27 @@ jobs:
       - name: Escanear
         # Bandit no tiene salida SARIF nativa: JSON + artefacto.
         run: bandit -r . -ll -f json -o bandit.json || true
+      - name: Bloquear si hay hallazgos MEDIUM o HIGH
+        # El escaneo usa -ll (solo MEDIUM/HIGH), así que cualquier
+        # resultado aquí ya es MEDIUM o HIGH; el filtro es defensa
+        # en profundidad por si cambia el nivel.
+        run: |
+          python3 - <<'EOF'
+          import json, sys
+          try:
+              data = json.load(open('bandit.json'))
+          except FileNotFoundError:
+              print('Bandit: no se generó bandit.json (el escaneo falló)')
+              sys.exit(1)
+          bad = [r for r in data.get('results', [])
+                 if r.get('issue_severity') in ('MEDIUM', 'HIGH')]
+          if bad:
+              print(f'Bandit: {len(bad)} hallazgo(s) MEDIUM/HIGH:')
+              for r in bad[:10]:
+                  print(f"  {r.get('issue_severity')} {r.get('filename')}:{r.get('line_number')} {r.get('test_id')} {r.get('issue_text')}")
+              sys.exit(1)
+          print('Bandit: 0 hallazgos MEDIUM/HIGH')
+          EOF
       - name: Guardar reporte
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -73,7 +94,7 @@ jobs:
       - name: Escanear
         run: semgrep --config p/python --config p/security-audit --sarif --output semgrep.sarif . || true
       - name: Subir resultados
-        uses: github/codeql-action/upload-sarif@74c1aea9df7c0f02e9b7bfe4a8935abf2e5e3aa6 # v3
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           sarif_file: semgrep.sarif
           category: semgrep
