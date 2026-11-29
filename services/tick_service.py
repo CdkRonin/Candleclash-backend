@@ -115,9 +115,21 @@ def limits_remaining(user: dict, month: str = None) -> dict:
 def max_sellable(user: dict) -> int:
     """Máximo $TICK vendible en la venta normal: todo el saldo
     (sin candado libre + con candado sin tope diario, solo mínimo
-    de 20 por venta)."""
+    de 20 por venta), MENOS el $TICK beta del pack Recluta
+    (tick_beta_locked: el regalo beta no se puede vender hasta
+    que la cuenta tenga un depósito — arreglo auditoría run-2,
+    HIGH pack-recluta-sybil)."""
     locked, unlocked = split_tick(user)
-    return locked + unlocked
+    sellable_locked = max(0, locked - beta_locked(user))
+    return sellable_locked + unlocked
+
+
+def beta_locked(user: dict) -> int:
+    """$TICK con candado del pack Recluta beta que NO se puede
+    vender (regalo de bienvenida, no depósito). Se gasta igual
+    que el resto dentro del juego (cajas, forja, entradas); solo
+    el retiro a USDT lo excluye. Un depósito futuro lo pone a 0."""
+    return max(0, int(user.get("tick_beta_locked", 0) or 0))
 
 
 def plan_sale(user: dict, amount: int) -> dict:
@@ -132,12 +144,20 @@ def plan_sale(user: dict, amount: int) -> dict:
             f"Mínimo para vender: {MIN_SALE} $TICK"
         )
     locked, unlocked = split_tick(user)
-    balance = locked + unlocked
-    if amount > balance:
+    # El $TICK beta del pack Recluta no se vende (ver max_sellable).
+    sellable = unlocked + max(0, locked - beta_locked(user))
+    if amount > sellable:
+        if beta_locked(user) > 0 and amount <= locked + unlocked:
+            raise ValueError(
+                f"Solo puedes vender {sellable} $TICK: "
+                f"{beta_locked(user)} $TICK son del pack Recluta beta "
+                f"y no se pueden vender hasta que hagas un depósito"
+            )
         raise ValueError(
-            f"Saldo $TICK insuficiente: tienes {balance} y "
+            f"Saldo $TICK insuficiente: tienes {sellable} vendibles y "
             f"quieres vender {amount}"
         )
+    balance = locked + unlocked
     from_unlocked = min(amount, unlocked)
     from_locked = amount - from_unlocked
     return {
@@ -163,9 +183,19 @@ def plan_window_sale(user: dict, amount: int,
         )
     locked, _unlocked = split_tick(user)
     lim = limits_remaining(user, month=month)
-    if amount > locked:
+    # La ventana también excluye el $TICK beta del pack Recluta.
+    sellable_locked = max(0, locked - beta_locked(user))
+    if amount > sellable_locked:
+        if beta_locked(user) > 0 and amount <= locked:
+            raise ValueError(
+                f"Solo puedes vender {sellable_locked} $TICK con "
+                f"candado con la ventana: {beta_locked(user)} $TICK "
+                f"son del pack Recluta beta y no se pueden vender "
+                f"hasta que hagas un depósito"
+            )
         raise ValueError(
-            f"No tienes suficiente $TICK con candado: tienes {locked} "
+            f"No tienes suficiente $TICK con candado: tienes "
+            f"{sellable_locked} vendibles "
             f"y quieres vender {amount} con la ventana mensual"
         )
     if amount > lim["window_remaining"]:
@@ -197,7 +227,8 @@ async def ensure_tick_split(db, wallet: str, user: dict = None) -> dict:
                                        {"_id": 0, "nonce": 0})
         if not user:
             return None
-    if user.get("tick_locked") is not None and user.get("tick_unlocked") is not None:
+    if user.get("tick_locked") is not None and user.get("tick_unlocked") is not None \
+            and user.get("tick_beta_locked") is not None:
         return user
     # Dos etapas: la primera calcula los cubos nuevos; la segunda
     # sincroniza los alias viejos con esos valores ya calculados
@@ -206,7 +237,8 @@ async def ensure_tick_split(db, wallet: str, user: dict = None) -> dict:
     await db.users.update_one(
         {"wallet_address": wallet,
          "$or": [{"tick_locked": {"$exists": False}},
-                 {"tick_unlocked": {"$exists": False}}]},
+                 {"tick_unlocked": {"$exists": False}},
+                 {"tick_beta_locked": {"$exists": False}}]},
         [{"$set": {
             "tick_unlocked": {"$ifNull": ["$tick_unlocked",
                                           {"$ifNull": ["$tick_bought", 0]}]},
@@ -215,6 +247,7 @@ async def ensure_tick_split(db, wallet: str, user: dict = None) -> dict:
                                             "$tick_balance",
                                             {"$ifNull": ["$tick_unlocked",
                                                           {"$ifNull": ["$tick_bought", 0]}]}]}]},
+            "tick_beta_locked": {"$ifNull": ["$tick_beta_locked", 0]},
             "tick_window_month": {"$ifNull": ["$tick_window_month", None]},
             "tick_window_used": {"$ifNull": ["$tick_window_used", 0]},
             "farm_date": {"$ifNull": ["$farm_date", None]},
@@ -253,7 +286,9 @@ async def apply_sale(db, wallet: str, amount: int,
         user = await db.users.find_one({"wallet_address": wallet})
         if not user:
             raise ValueError("Usuario no encontrado")
-        if user.get("tick_locked") is None or user.get("tick_unlocked") is None:
+        if (user.get("tick_locked") is None
+                or user.get("tick_unlocked") is None
+                or user.get("tick_beta_locked") is None):
             user = await ensure_tick_split(db, wallet, user)
         user = await ensure_usdt_cents(db, wallet, user)
         balance = int(user.get("tick_balance", 0))
@@ -268,6 +303,12 @@ async def apply_sale(db, wallet: str, amount: int,
                 "tick_balance": balance,
                 "tick_locked": locked,
                 "tick_unlocked": unlocked,
+                # Arreglo auditoría run-2, HIGH ensure-usdt-cents:
+                # el filtro también revalida el saldo USDT en
+                # centavos y el $TICK beta; si otra operación movió
+                # el USDT o el beta, no se aplica y se reintenta.
+                "usdt_balance": user.get("usdt_balance"),
+                "tick_beta_locked": user.get("tick_beta_locked", 0),
             },
             {
                 "$inc": {
@@ -312,7 +353,9 @@ async def apply_window_sale(db, wallet: str, amount: int,
         user = await db.users.find_one({"wallet_address": wallet})
         if not user:
             raise ValueError("Usuario no encontrado")
-        if user.get("tick_locked") is None or user.get("tick_unlocked") is None:
+        if (user.get("tick_locked") is None
+                or user.get("tick_unlocked") is None
+                or user.get("tick_beta_locked") is None):
             user = await ensure_tick_split(db, wallet, user)
         user = await ensure_usdt_cents(db, wallet, user)
         month = month_str()
@@ -328,6 +371,10 @@ async def apply_window_sale(db, wallet: str, amount: int,
                 "tick_unlocked": unlocked,
                 "tick_window_month": user.get("tick_window_month"),
                 "tick_window_used": user.get("tick_window_used", 0),
+                # Ver apply_sale: el USDT y el beta también se
+                # revalidan en el filtro.
+                "usdt_balance": user.get("usdt_balance"),
+                "tick_beta_locked": user.get("tick_beta_locked", 0),
             },
             {
                 "$inc": {
