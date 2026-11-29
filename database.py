@@ -46,6 +46,16 @@ async def connect_db():
         "status", unique=True,
         partialFilterExpression={"status": "active"})
     await db.coliseums.create_index([("status", 1), ("created_at", -1)])
+    # Cajas reales (economía v2): compras por wallet y día (la
+    # misión 'boxes' cuenta las compras de hoy).
+    await db.box_purchases.create_index(
+        [("wallet_address", 1), ("date", 1)])
+    await db.box_purchases.create_index(
+        [("wallet_address", 1), ("created_at", -1)])
+    # Tesorería (economía v2): un solo documento + eventos por mes.
+    await db.treasury.create_index("treasury_id", unique=True)
+    await db.treasury_events.create_index(
+        [("month", 1), ("created_at", -1)])
     print("✅ MongoDB conectado")
 
 
