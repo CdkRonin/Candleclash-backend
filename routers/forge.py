@@ -79,8 +79,8 @@ async def _charge_tick(db, wallet: str, cost: int) -> bool:
     había saldo (otra petición simultánea se lo llevó primero).
 
     Delega en services.tick_service.charge_tick: la regla (gastar
-    primero el ganado y luego el comprado, con reintento optimista)
-    vive en un solo sitio para forja, duelo y coliseo."""
+    primero el con candado y luego el sin candado, con reintento
+    optimista) vive en un solo sitio para forja, duelo y coliseo."""
     return await charge_tick(db, wallet, cost) is not None
 
 
