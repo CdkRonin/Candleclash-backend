@@ -107,8 +107,19 @@ def _box_view(box_id: str, box: dict) -> dict:
 
 @router.get("/boxes")
 async def list_boxes():
-    """Catálogo de cajas reales con precios en $TICK y contenido."""
-    return {"boxes": [_box_view(bid, b) for bid, b in settings.BOXES.items()]}
+    """Catálogo de cajas reales con precios en $TICK y contenido.
+    Defensivo (arreglo auditoría run-2, boxes-catalogue): una
+    entrada rota se salta con warning en vez de tumbar el catálogo
+    entero con 500. La validación fail-fast de config.py ya impide
+    arrancar con un catálogo roto; esto es la segunda línea."""
+    boxes = []
+    for bid, b in settings.BOXES.items():
+        try:
+            boxes.append(_box_view(bid, b))
+        except Exception as e:
+            logger.warning("caja %s inválida, se omite del catálogo: %s",
+                           bid, e)
+    return {"boxes": boxes}
 
 
 @router.post("/boxes/buy")
@@ -200,13 +211,18 @@ async def buy_box(
         })
 
         # Mejor caja: solo sube (la mejor marca el tope de farmeo).
+        # Escritura CONDICIONAL (arreglo auditoría run-2, M4): el
+        # filtro revalida el tier leído; si otra compra concurrente
+        # subió el tier, este $set no aplica y NO lo baja.
         current_tier = user.get("best_box_tier")
         if tier_rank(req.box_id) > tier_rank(current_tier):
-            await db.users.update_one(
-                {"wallet_address": wallet_l},
+            updated = await db.users.update_one(
+                {"wallet_address": wallet_l,
+                 "best_box_tier": current_tier},
                 {"$set": {"best_box_tier": req.box_id}},
             )
-            current_tier = req.box_id
+            if updated.modified_count == 1:
+                current_tier = req.box_id
 
         # 2 reclutas gratis: solo la primera compra desde $10.
         free_recruits_granted = False
