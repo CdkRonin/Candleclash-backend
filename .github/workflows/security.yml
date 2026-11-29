@@ -26,12 +26,13 @@ jobs:
       - name: Instalar Bandit
         run: pip install bandit
       - name: Escanear
-        run: bandit -r . -ll -f sarif -o bandit.sarif || true
-      - name: Subir resultados
-        uses: github/codeql-action/upload-sarif@v3
+        # Bandit no tiene salida SARIF nativa: JSON + artefacto.
+        run: bandit -r . -ll -f json -o bandit.json || true
+      - name: Guardar reporte
+        uses: actions/upload-artifact@v4
         with:
-          sarif_file: bandit.sarif
-          category: bandit
+          name: bandit
+          path: bandit.json
 
   pip-audit:
     name: pip-audit (vulnerabilidades de dependencias)
