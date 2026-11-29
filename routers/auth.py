@@ -11,8 +11,9 @@ from services.auth_service import (
 from services.energy_service import refresh_energy
 from services.rate_limit import ip_rate_limit, wallet_ip_rate_limit
 from services.tick_service import (
-    ensure_tick_split, split_tick, limits_remaining,
+    ensure_tick_split, split_tick, limits_remaining, today_str,
 )
+from services.economy_v2 import farm_state_for_user
 from database import get_db
 
 logger = logging.getLogger(__name__)
@@ -102,21 +103,43 @@ async def login(
 @router.get("/me")
 async def get_me(wallet: str = Depends(get_current_user)):
     """Retorna el perfil del usuario autenticado, con su energía
-    actualizada (regeneración calculada al leer) y la separación
-    $TICK comprado vs ganado con sus límites de venta
-    (ver services/tick_service.py)."""
+    actualizada (regeneración calculada al leer), la separación
+    $TICK con candado vs sin candado (economía v2, 2026-11-28) y
+    su estado de farmeo de hoy (mejor caja, tope y cuánto lleva).
+    `tick_bought` (= unlocked) y `tick_earned` (= locked) se
+    devuelven como alias. Ya no hay `earned_daily_remaining`
+    (la venta normal no tiene tope diario desde 2026-11-28)."""
     db = get_db()
     user = await db.users.find_one({"wallet_address": wallet}, {"_id": 0, "nonce": 0})
     if not user:
         raise HTTPException(status_code=404, detail="Usuario no encontrado")
     # Backfill perezoso en BD para usuarios viejos (una sola vez).
     user = await ensure_tick_split(db, wallet, user)
-    bought, earned = split_tick(user)
+    locked, unlocked = split_tick(user)
     lim = limits_remaining(user)
-    user["tick_bought"] = bought
-    user["tick_earned"] = earned
-    user["earned_daily_remaining"] = lim["earned_daily_remaining"]
+    user["tick_locked"] = locked
+    user["tick_unlocked"] = unlocked
+    # Alias viejos (= mismos valores, para el frontend actual).
+    user["tick_bought"] = unlocked
+    user["tick_earned"] = locked
     user["window_remaining"] = lim["window_remaining"]
+    user.pop("earned_daily_remaining", None)
+    # Farmeo de hoy: el tope lo marca la mejor caja; sin caja y con
+    # gladiadores, tope de Básica (5/día) — ver economy_v2.
+    best_tier = user.get("best_box_tier")
+    glad_count = 0
+    if best_tier is None:
+        glad_count = await db.gladiators.count_documents(
+            {"owner_wallet": wallet, "is_burned": False})
+    farm = farm_state_for_user(user, today_str(), glad_count)
+    user["best_box_tier"] = farm["best_box_tier"]
+    user["farm_cap_today"] = farm["farm_cap_today"]
+    user["farm_earned_today"] = farm["farm_earned_today"]
+    user["has_box"] = farm["has_box"]
+    claimed = bool(user.get("free_recruits_claimed"))
+    user["free_recruits_claimed"] = claimed
+    user["free_recruits_eligible"] = claimed or (
+        best_tier in ("escuadron", "batallon", "ballena", "ballena_plus"))
     energy = await refresh_energy(db, wallet)
     user["energy"] = energy["energy"]
     user["energy_next_in_min"] = energy["minutes_to_next"]
