@@ -26,6 +26,14 @@ class Settings(BaseSettings):
     # Economía
     TICK_BUY_RATE: float = 10.0     # 1 USDT = 10 $TICK
     TICK_SELL_RATE: float = 0.08    # 10 $TICK = 0.80 USDT
+    # Kill-switch de las rutas de valor (arreglo auditoría 1,
+    # 2026-11-29): VALUE_ROUTES_ENABLED=true (defecto, ON) /
+    # "false" (OFF). Acepta "true"/"1"/"yes" como ON (insensible
+    # a mayúsculas); cualquier otro valor es OFF. Se lee en
+    # arranque; en Render, cambiar la variable reinicia el
+    # servicio. Con OFF, las rutas que mueven valor devuelven
+    # 503. Ver services/kill_switch.py.
+    VALUE_ROUTES_ENABLED: str = "true"
     # Venta de $TICK (decisiones 2026-11-26 / 2026-11-27 / 2026-11-28):
     # el $TICK SIN CANDADO (comprado o ganado en duelo/coliseo) se
     # vende libre, sin tope; el $TICK CON CANDADO (farmeado) se vende
