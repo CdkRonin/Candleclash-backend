@@ -173,7 +173,7 @@ async def mint_gladiator(
         raise
     doc.pop("_id", None)  # insert_one añade _id (ObjectId) al dict; no se serializa a JSON
     logger.info(
-        "mint wallet=%s token=%s raza=%s linaje=%s nombre=%r",
+        "mint wallet=%s token=%s race=%s lineage=%s name=%s",
         wallet_l, doc["token_id"], race, lineage, doc.get("name"),
     )
     oracle_mults = OracleService.get_cached_multipliers()
