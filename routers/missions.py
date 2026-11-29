@@ -1,11 +1,4 @@
-"""Misiones diarias — CandleClash.
-
-El problema que arregla este router: los premios de misión vivían
-solo en el frontend (localStorage) y el siguiente sync con el
-servidor (que trae los saldos reales de /api/auth/me) los
-sobrescribía: el premio se perdía. Ahora el premio se acredita en
-el servidor con $inc atómico sobre tick_balance, y el frontend ya
-no suma $TICK local por misiones cuando hay sesión.
+"""Misiones diarias — CandleClash (economía v2, 2026-11-28).
 
 Reglas:
 - Día UTC (igual que el resto del servidor, que usa datetime.utcnow()).
@@ -16,21 +9,24 @@ Reglas:
 - Verificación con datos del servidor, sin confiar en el cliente:
   'battles' cuenta victorias de hoy en la colección battles;
   'forge' cuenta acciones de forja de hoy en forge_actions
-  (ascend/feed/rebirth registran ahí al tener éxito).
-  'boxes' NO se puede verificar: las cajas Básica/Escuadrón/
-  Batallón siguen siendo DEMO (no hay endpoints de cajas), así que
-  su premio se reclama una vez al día por confianza (beta) y se
-  verificará cuando las cajas sean reales. Eso queda marcado en
-  la respuesta (verified: false + note) y en la UI.
+  (ascend/feed/rebirth registran ahí al tener éxito);
+  'boxes' cuenta compras de caja de hoy en box_purchases
+  (las cajas ya son reales: routers/boxes.py).
+- Premios SOLO XP (nada de $TICK, decisión 2026-11-28): battles
+  120 XP, forge 80 XP, boxes 40 XP (ver config.MISSIONS). El XP se
+  acredita al gladiador que indique el jugador (debe pertenecerle
+  y no estar quemado) o, si no se indica, a su gladiador activo de
+  menor nivel.
 """
 from datetime import datetime
 import logging
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
+from typing import Optional
 from pymongo.errors import DuplicateKeyError
 from routers.auth import get_current_user
 from services.rate_limit import wallet_rate_limit
-from services.tick_service import ensure_tick_split
+from services.economy_v2 import add_xp
 from database import get_db
 from config import settings
 
@@ -49,8 +45,7 @@ def _day_start() -> datetime:
 
 async def _progress(db, wallet: str, mission_id: str):
     """Progreso de hoy verificado con datos del servidor.
-    Devuelve (progress, completed). Para 'boxes' progress es None:
-    no hay nada que verificar (cajas demo)."""
+    Devuelve (progress, completed)."""
     start = _day_start()
     if mission_id == "battles":
         wins = await db.battles.count_documents({
@@ -66,14 +61,19 @@ async def _progress(db, wallet: str, mission_id: str):
         })
         return n, n >= settings.MISSIONS["forge"]["target"]
     if mission_id == "boxes":
-        return None, False
+        n = await db.box_purchases.count_documents({
+            "wallet_address": wallet,
+            "date": _today_str(),
+        })
+        return n, n >= settings.MISSIONS["boxes"]["target"]
     return 0, False
 
 
 @router.get("/status")
 async def mission_status(wallet: str = Depends(get_current_user)):
     """Estado de las misiones de hoy para esta wallet: progreso
-    verificado, si ya se reclamó y el premio de cada una."""
+    verificado, si ya se reclamó y el premio de XP de cada una.
+    Las misiones ya no dan $TICK (reward_tick: 0)."""
     db = get_db()
     date = _today_str()
     out = []
@@ -82,24 +82,48 @@ async def mission_status(wallet: str = Depends(get_current_user)):
         claimed = await db.mission_claims.find_one({
             "wallet_address": wallet, "mission_id": mid, "date": date,
         })
-        item = {
+        out.append({
             "mission_id": mid,
             "label":      m["label"],
             "target":     m["target"],
-            "reward":     m["reward"],
+            "reward_xp":  m["reward_xp"],
+            "reward_tick": 0,
             "progress":   progress,
             "completed":  completed,
             "claimed":    bool(claimed),
             "verified":   m["verified"],
-        }
-        if "note" in m:
-            item["note"] = m["note"]
-        out.append(item)
+        })
     return {"date": date, "missions": out}
 
 
 class ClaimRequest(BaseModel):
     mission_id: str
+    gladiator_id: Optional[str] = None  # token_id que recibe el XP
+
+
+async def _pick_gladiator(db, wallet: str, gladiator_id: Optional[str]):
+    """Gladiador que recibe el XP: el indicado (debe pertenecer al
+    usuario y no estar quemado) o el activo de menor nivel."""
+    if gladiator_id:
+        doc = await db.gladiators.find_one({
+            "token_id": gladiator_id,
+            "owner_wallet": wallet,
+            "is_burned": False,
+        })
+        if not doc:
+            raise HTTPException(
+                status_code=400,
+                detail="Gladiador no encontrado o no te pertenece")
+        return doc
+    doc = await db.gladiators.find_one(
+        {"owner_wallet": wallet, "is_burned": False},
+        sort=[("level", 1), ("created_at", 1)],
+    )
+    if not doc:
+        raise HTTPException(
+            status_code=400,
+            detail="No tienes gladiadores para recibir el XP")
+    return doc
 
 
 @router.post("/claim")
@@ -108,26 +132,31 @@ async def claim_mission(
     wallet: str = Depends(get_current_user),
     _limit=Depends(wallet_rate_limit(10, 60, "missions")),
 ):
-    """Reclama el premio de una misión completada hoy. Acredita el
-    $TICK al saldo del servidor (emisión del juego, igual que los
-    premios de batalla). Una sola vez por misión por día.
-    Límite: 10/min por wallet."""
+    """Reclama el premio de XP de una misión completada hoy. Una
+    sola vez por misión por día. Límite: 10/min por wallet."""
     m = settings.MISSIONS.get(req.mission_id)
     if not m:
         raise HTTPException(status_code=400, detail="Misión no válida")
     db = get_db()
     date = _today_str()
 
-    # Verificación con datos del servidor (salvo 'boxes': beta por
-    # confianza, las cajas aún son demo y no hay nada que verificar).
+    # Verificación con datos del servidor (las 3 misiones son
+    # verificables desde la economía v2).
     progress, completed = await _progress(db, wallet, req.mission_id)
-    if m["verified"] and not completed:
+    if not completed:
         if req.mission_id == "battles":
             detail = (f"Aún no completas esta misión: "
                       f"llevas {progress}/{m['target']} victorias hoy")
-        else:
+        elif req.mission_id == "forge":
             detail = "Aún no completas esta misión: usa la Forja hoy"
+        else:
+            detail = "Aún no completas esta misión: abre una caja hoy"
         raise HTTPException(status_code=400, detail=detail)
+
+    # Gladiador que recibe el XP (antes de registrar el reclamo,
+    # para no gastar el reclamo diario si no hay gladiador válido).
+    target = await _pick_gladiator(db, wallet, req.gladiator_id)
+    reward_xp = int(m["reward_xp"])
 
     # Reclamo atómico: el índice único impide dos reclamos el mismo día.
     try:
@@ -135,25 +164,52 @@ async def claim_mission(
             "wallet_address": wallet,
             "mission_id":     req.mission_id,
             "date":           date,
-            "reward":         m["reward"],
+            "reward_xp":      reward_xp,
+            "gladiator_id":   target["token_id"],
             "claimed_at":     datetime.utcnow(),
         })
     except DuplicateKeyError:
         raise HTTPException(status_code=409, detail="Ya reclamaste esta misión hoy")
 
-    await ensure_tick_split(db, wallet)
-    await db.users.update_one(
-        {"wallet_address": wallet},
-        {"$inc": {"tick_balance": m["reward"],
-                  "tick_earned": m["reward"]}},
+    # Acreditar el XP releyendo los valores justo antes (igual que
+    # en run_battle, para no pisar una forja simultánea).
+    fresh = await db.gladiators.find_one({
+        "token_id": target["token_id"],
+        "owner_wallet": wallet,
+        "is_burned": False,
+    })
+    if not fresh:
+        raise HTTPException(
+            status_code=400, detail="El gladiador ya no está disponible")
+    new_level, new_xp = add_xp(fresh["level"], fresh["xp"], reward_xp)
+    applied = await db.gladiators.update_one(
+        {"token_id": target["token_id"],
+         "owner_wallet": wallet,
+         "is_burned": False,
+         "level": fresh["level"], "xp": fresh["xp"]},
+        {"$set": {"xp": new_xp, "level": new_level,
+                  "updated_at": datetime.utcnow()}},
     )
+    if applied.modified_count == 0:
+        logger.warning(
+            "misiones: no se pudo aplicar el XP al gladiador %s "
+            "(cambio concurrente); reclamo ya registrado",
+            target["token_id"],
+        )
+        # El reclamo ya quedó registrado: no se reintenta el XP
+        # aquí (el usuario no pierde el día: el reclamo existe y
+        # el XP no se duplicará). Se devuelve lo calculado.
     logger.info(
-        "missions claim wallet=%s mision=%s tick=+%d fecha=%s",
-        wallet, req.mission_id, m["reward"], date,
+        "misiones claim wallet=%s mision=%s xp=+%d gladiador=%s fecha=%s",
+        wallet, req.mission_id, reward_xp, target["token_id"], date,
     )
     return {
-        "success":      True,
-        "mission_id":   req.mission_id,
-        "tick_awarded": m["reward"],
-        "date":         date,
+        "success": True,
+        "mission_id": req.mission_id,
+        "xp_awarded": reward_xp,
+        "gladiator_id": target["token_id"],
+        "gladiator_level": new_level,
+        "gladiator_xp": new_xp,
+        "date": date,
+        "tick_awarded": 0,
     }
