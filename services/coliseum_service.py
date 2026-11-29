@@ -42,7 +42,7 @@ from config import settings
 from services.kill_switch import value_routes_enabled
 from services.money import tick_to_usdt_cents
 from services.tick_service import charge_tick, ensure_tick_split, refund_tick
-from services.treasury_service import record_safe
+from services.treasury_service import record_or_queue
 from database import get_db
 
 logger = logging.getLogger(__name__)
@@ -153,18 +153,30 @@ async def _compute_standings(db, col: dict) -> list:
     return standings, pot, house, pool
 
 
-async def _credit_prize(db, col: dict, wallet: str, prize: int):
-    """Acredita un premio de coliseo ($TICK SIN CANDADO) y deja el
-    registro en el libro de pagos (coliseum_payments). El libro es
-    lo que impide pagar dos veces: su índice único
-    (coliseum_id, wallet) hace que solo un reclamo prospere."""
+async def _credit_prize(db, col: dict, wallet: str, prize: int) -> bool:
+    """Acredita un premio de coliseo ($TICK SIN CANDADO) EXACTAMENTE
+    UNA VEZ (arreglo auditoría run-2, stale-claim-recredit): el
+    filtro exige que el coliseo NO esté en
+    `coliseum_prizes_received` del usuario y el $addToSet lo marca
+    en la MISMA actualización atómica que el $inc. Si el proceso
+    original acreditó y murió antes de marcar "paid", el retake
+    del reclamo viejo NO vuelve a acreditar (antes sí: el libro
+    de pagos solo guardaba el reclamo, no la acreditación).
+    Devuelve True si acreditó, False si ya estaba acreditado.
+    Lanza si el usuario no existe (no se marca paid sin pagar)."""
     await ensure_tick_split(db, wallet)
-    await db.users.update_one(
-        {"wallet_address": wallet},
+    user = await db.users.find_one({"wallet_address": wallet})
+    if not user:
+        raise ValueError(f"coliseo: usuario {wallet} no existe")
+    res = await db.users.update_one(
+        {"wallet_address": wallet,
+         "coliseum_prizes_received": {"$ne": col["coliseum_id"]}},
         {"$inc": {"tick_balance": prize,
                   "tick_unlocked": prize,
-                  "tick_bought": prize}},
+                  "tick_bought": prize},
+         "$addToSet": {"coliseum_prizes_received": col["coliseum_id"]}},
     )
+    return res.modified_count == 1
 
 
 async def _pay_standings(db, col: dict):
@@ -236,12 +248,27 @@ async def _pay_standings(db, col: dict):
             claimed = True
         if not claimed:
             continue
+        # Si ya estaba acreditado (retake de un reclamo viejo cuyo
+        # proceso original sí pagó), _credit_prize no acredita de
+        # nuevo pero el pago SÍ se marca paid: el premio ya está en
+        # el saldo del usuario.
         await _credit_prize(db, col, wallet, prize)
-        await db.coliseum_payments.update_one(
-            {"coliseum_id": col["coliseum_id"], "wallet": wallet,
-             "claim_id": claim_id},
-            {"$set": {"status": "paid", "updated_at": _now()}},
-        )
+        # Marcar paid con reintento y resultado verificado (antes
+        # best-effort sin comprobar: un fallo transitorio dejaba el
+        # pago en "claimed" y el retake volvía a intentarlo).
+        for _attempt in range(3):
+            marked = await db.coliseum_payments.update_one(
+                {"coliseum_id": col["coliseum_id"], "wallet": wallet,
+                 "claim_id": claim_id},
+                {"$set": {"status": "paid", "updated_at": _now()}},
+            )
+            if marked.modified_count == 1:
+                break
+        else:
+            logger.warning("coliseo %s: no se pudo marcar paid el "
+                           "pago de %s tras 3 intentos (el premio ya "
+                           "está acreditado; el libro lo retomará)",
+                           col["coliseum_id"], wallet)
         try:
             await db.coliseums.update_one(
                 {"coliseum_id": col["coliseum_id"],
@@ -276,7 +303,7 @@ async def _record_house_cut(db, col: dict):
         return  # Otro proceso ya lo registró.
     house_tick = int(col.get("house_cut", 0))
     if house_tick > 0:
-        await record_safe(
+        await record_or_queue(
             db, tick_to_usdt_cents(house_tick),
             "coliseum_house", col["coliseum_id"])
 
