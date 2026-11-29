@@ -10,6 +10,7 @@ from services.auth_service import (
 )
 from services.energy_service import refresh_energy
 from services.rate_limit import ip_rate_limit, wallet_ip_rate_limit
+from services.money import cents_to_dollars, ensure_usdt_cents
 from services.tick_service import (
     ensure_tick_split, split_tick, limits_remaining, today_str,
 )
@@ -115,6 +116,11 @@ async def get_me(wallet: str = Depends(get_current_user)):
         raise HTTPException(status_code=404, detail="Usuario no encontrado")
     # Backfill perezoso en BD para usuarios viejos (una sola vez).
     user = await ensure_tick_split(db, wallet, user)
+    # Migración perezosa del saldo USDT a centavos enteros (arreglo
+    # auditoría 3B): si era float en dólares se convierte y se
+    # persiste; en la respuesta sigue en dólares (contrato estable).
+    user = await ensure_usdt_cents(db, wallet, user)
+    user["usdt_balance"] = cents_to_dollars(user.get("usdt_balance", 0))
     locked, unlocked = split_tick(user)
     lim = limits_remaining(user)
     user["tick_locked"] = locked
