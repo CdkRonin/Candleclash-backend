@@ -42,6 +42,8 @@ from services.tick_service import (
     try_credit_farm_win,
 )
 from services.economy_v2 import farm_state_for_user, squad_winner
+from services.kill_switch import value_routes_enabled
+from services.money import tick_to_usdt_cents
 from services.treasury_service import record_safe
 from services.coliseum_service import record_win
 from config import ability_for_race, settings
@@ -53,11 +55,11 @@ ACTIONS = ("attack", "ability", "defend")
 
 # Comisión de la casa en duelos con entrada (economía v2, 2026-11-28):
 # del bote conceptual de 20 $TICK (10 del jugador + 10 del rival del
-# servidor), el ganador se lleva 18 y la casa 2 $TICK = 0.16 USDT
-# (2 × TICK_SELL_RATE) a la tesorería. Solo hay bote si hay ganador:
-# en empate se devuelve la entrada y la casa no cobra.
+# servidor), el ganador se lleva 18 y la casa 2 $TICK = 16 centavos
+# (2 × 8 centavos por $TICK) a la tesorería. Solo hay bote si hay
+# ganador: en empate se devuelve la entrada y la casa no cobra.
 DUEL_HOUSE_TICK = settings.DUEL_ENTRY_TICK * 2 - settings.DUEL_WIN_PRIZE_TICK  # 2
-DUEL_HOUSE_USDT = round(DUEL_HOUSE_TICK * settings.TICK_SELL_RATE, 2)          # 0.16
+DUEL_HOUSE_CENTS = tick_to_usdt_cents(DUEL_HOUSE_TICK)  # 16 centavos
 
 
 def _fighter_state(stats: dict, is_p1: bool) -> dict:
@@ -609,13 +611,26 @@ async def _apply_duel_rewards(db, duel: dict) -> dict:
     rewards = battle_rewards(duel["winner"])
     paid = duel.get("paid", False)
     squad = duel.get("squad")
+    # Kill-switch (arreglo auditoría 1): si la economía se pausó
+    # mientras el duelo estaba en curso, al terminar NO se acredita
+    # ningún premio ni se devuelve la entrada (el $TICK no se mueve
+    # mientras el switch está OFF); el duelo termina igual.
+    value_on = value_routes_enabled()
+    if paid and not value_on:
+        logger.warning("duelo %s terminado con kill-switch OFF: "
+                       "premio no acreditado", duel["duel_id"])
     # Farmeo con candado (solo práctica; el duelo con entrada no
     # farmea: su premio es sin candado). Se rellena en la rama de
     # práctica; en duelo pagado queda en 0.
     farm_tick = 0
     farm_cap_today = 0
     farm_earned_today = 0
-    if paid:
+    if paid and not value_on:
+        tick = 0
+        tick_unlocked = 0
+        entry_refunded = 0
+        xp_gained = 0
+    elif paid:
         if duel["winner"] == "p1":
             tick = duel.get("prize_tick", settings.DUEL_WIN_PRIZE_TICK)
             tick_unlocked = tick
@@ -686,11 +701,13 @@ async def _apply_duel_rewards(db, duel: dict) -> dict:
         {"$max": {"trophies": 0}},
     )
     # Comisión de la casa a la tesorería (solo duelos pagados con
-    # ganador; en empate no hay bote y no se cobra nada).
-    if paid and duel["winner"] in ("p1", "p2"):
-        await record_safe(db, DUEL_HOUSE_USDT, "duel_house", duel["duel_id"])
-    # Punto de coliseo: solo victorias en duelos CON ENTRADA.
-    if paid and duel["winner"] == "p1":
+    # ganador; en empate no hay bote y no se cobra nada; con el
+    # kill-switch OFF no se mueve nada).
+    if paid and value_on and duel["winner"] in ("p1", "p2"):
+        await record_safe(db, DUEL_HOUSE_CENTS, "duel_house", duel["duel_id"])
+    # Punto de coliseo: solo victorias en duelos CON ENTRADA y con
+    # la economía activa.
+    if paid and value_on and duel["winner"] == "p1":
         try:
             await record_win(db, wallet)
         except Exception as e:
