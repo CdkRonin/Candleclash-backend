@@ -66,6 +66,12 @@ async def mint_gladiator(
     Límite: 2 gladiadores gratis por wallet (los existentes cuentan).
     Límite de velocidad: 5/min por wallet.
 
+    Economía v2 (2026-11-28): el mint gratis es SOLO para quien
+    compró una caja desde $10 (free_recruits_claimed) o ya había
+    usado >= 1 recluta gratis antes del cambio (free_mints_used > 0,
+    abuelo). Sin caja no hay gladiadores reales: el modo invitado
+    es solo demo. Si no cumple, 403 con el motivo.
+
     El límite es ATÓMICO (contador free_mints_used en users, con
     find_one_and_update + $inc bajo el filtro < 2): antes se contaban
     los gladiadores y luego se insertaba, y dos mints simultáneos con
@@ -89,6 +95,22 @@ async def mint_gladiator(
         raise HTTPException(status_code=400, detail=f"Raza inválida: {race}")
     if lineage not in CRYPTO_ATTRIBUTE_MAP:
         raise HTTPException(status_code=400, detail=f"Linaje inválido: {lineage}")
+
+    # Puerta de entrada (economía v2, 2026-11-28): los reclutas
+    # gratis son solo para quien compró una caja desde $10
+    # (free_recruits_claimed) o ya había usado >= 1 recluta gratis
+    # antes del cambio (free_mints_used > 0). Se lee el campo tal
+    # cual (sin inicialización perezosa: un usuario con gladiadores
+    # del pack no es abuelo de reclutas gratis).
+    owner = await db.users.find_one({"wallet_address": wallet_l})
+    if not owner or (not owner.get("free_recruits_claimed")
+                     and int(owner.get("free_mints_used") or 0) <= 0):
+        raise HTTPException(
+            status_code=403,
+            detail="Los reclutas gratis son solo para quienes compraron "
+                   "una caja desde $10. Compra una caja Escuadrón o "
+                   "superior para desbloquear tus 2 reclutas gratis.",
+        )
 
     # Inicialización perezosa del contador (una sola vez por wallet):
     # solo si el campo no existe, se fija al conteo real actual.
