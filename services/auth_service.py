@@ -26,25 +26,50 @@ def generate_nonce() -> str:
 SIGN_MESSAGE_DOMAIN = "candleclash.vercel.app"
 
 
-def build_login_message(wallet_address: str, nonce: str) -> str:
+def login_message_issued_at() -> str:
+    """Hora UTC actual en ISO (sin zona), para sellar el nonce."""
+    return datetime.utcnow().isoformat(timespec="seconds")
+
+
+def is_login_message_fresh(issued_at) -> bool:
+    """True si el mensaje se emitió dentro de la ventana permitida
+    (LOGIN_MESSAGE_MAX_AGE_MINUTES). Sin fecha, con fecha inválida
+    o futura, no es válido: una firma robada por phishing no sirve
+    para siempre."""
+    if not issued_at:
+        return False
+    try:
+        when = datetime.fromisoformat(str(issued_at))
+    except ValueError:
+        return False
+    age = datetime.utcnow() - when
+    return timedelta(0) <= age <= timedelta(
+        minutes=settings.LOGIN_MESSAGE_MAX_AGE_MINUTES)
+
+
+def build_login_message(wallet_address: str, nonce: str, issued_at: str) -> str:
     """Mensaje exacto que firma el usuario con MetaMask (EIP-191).
     Lo usan tanto /nonce (para mostrarlo) como verify_signature
-    (para reconstruirlo): ambos deben coincidir byte a byte."""
+    (para reconstruirlo): ambos deben coincidir byte a byte.
+    issued_at es la hora UTC en que se emitió el nonce; el mensaje
+    caduca a los LOGIN_MESSAGE_MAX_AGE_MINUTES."""
     return (
         "CandleClash — Inicio de sesión\n"
         f"Dominio: {SIGN_MESSAGE_DOMAIN}\n"
         "Esta firma es gratuita: no mueve fondos ni autoriza transacciones.\n"
         f"Nonce: {nonce}\n"
-        f"Dirección: {wallet_address}"
+        f"Dirección: {wallet_address}\n"
+        f"Emitido (UTC): {issued_at}"
     )
 
 
-def verify_signature(wallet_address: str, nonce: str, signature: str) -> bool:
+def verify_signature(wallet_address: str, nonce: str, signature: str,
+                     issued_at: str) -> bool:
     """
     Verifica que la firma corresponde al wallet_address.
     El usuario firmó el mensaje con MetaMask (EIP-191).
     """
-    message = build_login_message(wallet_address, nonce)
+    message = build_login_message(wallet_address, nonce, issued_at)
     message_hash = encode_defunct(text=message)
     try:
         recovered = Account.recover_message(message_hash, signature=signature)
@@ -114,14 +139,18 @@ async def get_or_create_user(wallet_address: str) -> dict:
             "created_at":     datetime.utcnow(),
             "last_login":     datetime.utcnow(),
             "nonce":          generate_nonce(),
+            "nonce_issued_at": login_message_issued_at(),
         }
         await db.users.insert_one(user)
     else:
         # Renovar nonce en cada login para seguridad
         new_nonce = generate_nonce()
+        new_issued = login_message_issued_at()
         await db.users.update_one(
             {"wallet_address": wallet},
-            {"$set": {"last_login": datetime.utcnow(), "nonce": new_nonce}},
+            {"$set": {"last_login": datetime.utcnow(), "nonce": new_nonce,
+                      "nonce_issued_at": new_issued}},
         )
         user["nonce"] = new_nonce
+        user["nonce_issued_at"] = new_issued
     return user
