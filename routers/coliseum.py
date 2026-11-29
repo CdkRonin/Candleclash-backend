@@ -6,6 +6,7 @@ from pydantic import BaseModel
 from typing import List
 
 from routers.auth import get_current_user
+from services.kill_switch import require_value_routes
 from services.rate_limit import wallet_rate_limit
 from services.coliseum_service import (
     enter_coliseum,
@@ -26,6 +27,7 @@ async def coliseum_enter(
     req: ColiseumEnterRequest,
     wallet: str = Depends(get_current_user),
     _limit=Depends(wallet_rate_limit(10, 60, "coliseum_enter")),
+    _guard=Depends(require_value_routes),
 ):
     """Inscribe al jugador en el coliseo activo (10 $TICK, con
     candado primero, igual que la forja). Exige un escuadrón de 3
