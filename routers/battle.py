@@ -1,5 +1,6 @@
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
+from typing import List, Optional
 from routers.auth import get_current_user
 from services.battle_service import run_battle, NoEnergyError
 from services.duel_service import start_duel, act_duel, get_duel
@@ -14,7 +15,8 @@ class BattleRequest(BaseModel):
 
 
 class DuelStartRequest(BaseModel):
-    gladiator_id: str   # token_id del NFT que peleará
+    gladiator_id: Optional[str] = None   # 1v1 de práctica
+    gladiator_ids: Optional[List[str]] = None  # Escuadrón de 3 (duelo con entrada)
     paid: bool = False  # Duelo con entrada: 10 $TICK, ganador 18
 
 
@@ -69,14 +71,17 @@ async def duel_start(
     403. Devuelve el estado inicial del duelo y el oponente.
     Límite: 5/min por wallet.
 
-    Con paid=true es un duelo con entrada (decisión 2026-11-26):
-    cobra 10 $TICK al empezar (sin saldo responde 400 y no se crea
-    nada); si ganas recibes 18 $TICK, si empatas se te devuelven los
-    10 y si pierdes no recibes nada. El premio sustituye al premio de
-    batalla de 8–30 (no se suma).
+    Con paid=true es un duelo con entrada (economía v2, 2026-11-28):
+    por ESCUADRÓN — 3 gladiadores Nv 10+ en `gladiator_ids`, mejor
+    de 3 bouts 1v1; cobra 10 $TICK al empezar (sin saldo responde
+    400 y no se crea nada); si ganas recibes 18 $TICK SIN CANDADO,
+    si empatas se te devuelven los 10 y si pierdes no recibes nada.
+    NO da XP. Con paid=false es práctica 1v1 con `gladiator_id`,
+    como hoy, SIN CAMBIO.
     """
     try:
-        return await start_duel(wallet, req.gladiator_id, paid=req.paid)
+        return await start_duel(wallet, req.gladiator_id, paid=req.paid,
+                                gladiator_ids=req.gladiator_ids)
     except NoEnergyError as e:
         raise HTTPException(status_code=403, detail=str(e))
     except ValueError as e:
