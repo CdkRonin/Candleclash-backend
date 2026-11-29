@@ -10,7 +10,13 @@ from datetime import datetime
 from models.gladiator import Gladiator
 from services.oracle_service import OracleService
 from services.energy_service import refresh_energy, compute_energy
-from services.tick_service import ensure_tick_split
+from services.tick_service import (
+    ensure_tick_split,
+    rollback_farm_win,
+    today_str,
+    try_credit_farm_win,
+)
+from services.economy_v2 import farm_state_for_user
 from config import ability_for_race
 from database import get_db
 
@@ -348,10 +354,10 @@ async def run_battle(player_wallet: str, gladiator_id: str) -> dict:
     2. Genera un oponente automático calibrado
     3. Calcula stats con el oráculo
     4. Simula la batalla EN MEMORIA (sin escribir nada)
-    5. Aplica en UNA sola actualización atómica: −1 energía + recompensas
-       ($TICK, trofeos, victorias/derrotas), con filtro energy >= 1. Si
-       dos batallas simultáneas pelean por la última energía, solo una
-       aplica; la otra recibe NoEnergyError y no pierde nada.
+    5. Acredita el farmeo (solo si ganó y queda tope hoy: 1 $TICK
+       con candado, atómico con chequeo de tope) y aplica en UNA
+       sola actualización atómica: −1 energía + trofeos. Si la
+       energía falla tras el crédito, el farmeo se deshace.
     6. Actualiza el XP del gladiador (releyendo sus valores justo antes).
     7. Guarda el documento de batalla; si ESO falla, solo queda en el
        log: el usuario ya tiene su energía descontada y sus recompensas.
@@ -386,9 +392,13 @@ async def run_battle(player_wallet: str, gladiator_id: str) -> dict:
     player_won = result["winner"] == "p1"
 
     # Recompensas (ver battle_rewards: el empate no quita trofeos
-    # ni cuenta como derrota).
+    # ni cuenta como derrota). El $TICK ya NO sale de battle_rewards:
+    # economía v2 (2026-11-28): la victoria da 1 $TICK CON CANDADO
+    # solo por las primeras N victorias del día según la mejor caja
+    # del usuario (ver try_credit_farm_win); derrota 0, empate 0.
+    # El XP y los trofeos siguen siendo los de battle_rewards.
     rewards = battle_rewards(result["winner"])
-    tick_reward = rewards["tick"]
+    tick_reward = 0
     xp_gained = rewards["xp"]
     trophy_delta = rewards["trophies"]
 
@@ -401,22 +411,45 @@ async def run_battle(player_wallet: str, gladiator_id: str) -> dict:
             f"{energy_state['minutes_to_next']} min."
         )
 
-    # UNA sola actualización atómica: energía + recompensas juntas.
-    # El $TICK de batalla es ganado (a tick_earned, no a tick_bought).
-    await ensure_tick_split(db, player_wallet)
+    # Farmeo diario (economía v2): solo las victorias farmean, y
+    # solo hasta el tope de hoy. El crédito es atómico con chequeo
+    # de tope (try_credit_farm_win): si dos batallas simultáneas
+    # ganan a la vez, solo una se lleva el último $TICK del tope.
+    farm_cap_today = 0
+    farm_earned_today = 0
+    farm_credited = False
+    if player_won:
+        await ensure_tick_split(db, player_wallet)
+        user_doc = await db.users.find_one(
+            {"wallet_address": player_wallet.lower()})
+        glad_count = await db.gladiators.count_documents(
+            {"owner_wallet": player_wallet.lower(), "is_burned": False})
+        farm = farm_state_for_user(user_doc or {}, today_str(), glad_count)
+        farm_cap_today = farm["farm_cap_today"]
+        farm_earned_today = farm["farm_earned_today"]
+        farm_credited, farm_earned_today = await try_credit_farm_win(
+            db, player_wallet.lower(), farm_cap_today)
+        tick_reward = 1 if farm_credited else 0
+    farm_remaining_today = max(0, farm_cap_today - farm_earned_today)
+
+    # UNA sola actualización atómica: energía + trofeos juntos. El
+    # $TICK ya se acreditó aparte (try_credit_farm_win): NO se suma
+    # aquí o se pagaría dos veces.
     applied = await db.users.update_one(
         {"wallet_address": player_wallet.lower(), "energy": {"$gte": 1}},
         {"$inc": {
             "energy": -1,
-            "tick_balance": tick_reward,
-            "tick_earned": tick_reward,
             "trophies":     trophy_delta,
             "wins":         rewards["wins"],
             "losses":       rewards["losses"],
         }},
     )
     if applied.modified_count == 0:
-        # Otra batalla simultánea ganó la última energía.
+        # Otra batalla simultánea ganó la última energía: deshacer
+        # el crédito de farmeo (si lo hubo) para no gastar el tope
+        # en una batalla que no ocurrió.
+        if farm_credited:
+            await rollback_farm_win(db, player_wallet.lower())
         state = await refresh_energy(db, player_wallet)
         raise NoEnergyError(
             f"Sin energía. Próxima energía en {state['minutes_to_next']} min."
@@ -482,6 +515,9 @@ async def run_battle(player_wallet: str, gladiator_id: str) -> dict:
         "result":          result,
         "log":             log,
         "tick_reward":     tick_reward,
+        "tick_locked_earned": tick_reward,
+        "farm_cap_today":  farm_cap_today,
+        "farm_earned_today": farm_earned_today,
         "xp_gained":       xp_gained,
         "level_after":     new_level,
         "timestamp":       datetime.utcnow(),
@@ -500,6 +536,10 @@ async def run_battle(player_wallet: str, gladiator_id: str) -> dict:
         "result":       result["winner"],
         "rounds":       result["rounds"],
         "tick_reward":  tick_reward,
+        "tick_locked_earned": tick_reward,
+        "farm_cap_today": farm_cap_today,
+        "farm_earned_today": farm_earned_today,
+        "farm_remaining_today": farm_remaining_today,
         "xp_gained":    xp_gained,
         "level_after":  new_level,
         "leveled_up":   new_level > p1_gladiator.level,
