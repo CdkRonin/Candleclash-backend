@@ -3,6 +3,7 @@ premio al top 10. Ver services/coliseum_service.py."""
 
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
+from typing import List
 
 from routers.auth import get_current_user
 from services.rate_limit import wallet_rate_limit
@@ -17,7 +18,7 @@ router = APIRouter()
 
 
 class ColiseumEnterRequest(BaseModel):
-    gladiator_id: str   # token_id del NFT con el que participas
+    gladiator_ids: List[str]   # Escuadrón de 3 token_ids, Nv 10+ cada uno
 
 
 @router.post("/enter")
@@ -26,15 +27,17 @@ async def coliseum_enter(
     wallet: str = Depends(get_current_user),
     _limit=Depends(wallet_rate_limit(10, 60, "coliseum_enter")),
 ):
-    """Inscribe al jugador en el coliseo activo (10 $TICK, ganado
-    primero, igual que la forja). Si ya está inscrito o el coliseo
-    está lleno responde 409; sin saldo responde 400. La entrada no
-    se devuelve si el jugador no juega. Si al entrar se llega a 50
-    inscritos, el coliseo se cierra en el acto y se pagan los premios.
-    Límite: 10/min por wallet."""
+    """Inscribe al jugador en el coliseo activo (10 $TICK, con
+    candado primero, igual que la forja). Exige un escuadrón de 3
+    gladiadores Nv 10+ (economía v2, 2026-11-28). Si ya está
+    inscrito o el coliseo está lleno responde 409; sin saldo o con
+    escuadrón inválido responde 400. La entrada no se devuelve si
+    el jugador no juega. Si al entrar se llega a 50 inscritos, el
+    coliseo se cierra en el acto y se pagan los premios (en $TICK
+    SIN CANDADO). Límite: 10/min por wallet."""
     db = get_db()
     try:
-        col = await enter_coliseum(db, wallet, req.gladiator_id)
+        col = await enter_coliseum(db, wallet, req.gladiator_ids)
     except ValueError as e:
         msg = str(e)
         if "Ya estás inscrito" in msg or "lleno" in msg:
