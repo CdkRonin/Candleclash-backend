@@ -11,13 +11,23 @@ on:
 permissions:
   contents: read
 
+# Arreglo auditoría run-2, LOW ci-unpinned-test-deps: las acciones
+# van fijadas por SHA de commit (el tag queda en comentario para
+# legibilidad) y las dependencias de test con versión exacta, para
+# que una etiqueta movible o un release nuevo no cambie lo que corre
+# la CI por debajo. La concurrencia cancela ejecuciones viejas del
+# mismo ref (un push nuevo no espera al anterior).
+concurrency:
+  group: backend-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
       - run: pip install -r requirements.txt
@@ -29,5 +39,5 @@ jobs:
       # roto se desactiva con PYTEST_DISABLE_PLUGIN_AUTOLOAD=1;
       # pytest sale con código != 0 si un test falla, así que la
       # CI falla con él.
-      - run: pip install pytest mongomock-motor
+      - run: pip install pytest==9.2.0 mongomock-motor==0.0.36
       - run: PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest tests/ -q
