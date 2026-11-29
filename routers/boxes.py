@@ -23,11 +23,14 @@ fecha, gladiadores creados): es lo que verifica la misión diaria
 import logging
 import uuid
 from datetime import datetime
+from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
+from pymongo.errors import DuplicateKeyError
 
 from routers.auth import get_current_user
+from services.kill_switch import require_value_routes
 from services.rate_limit import wallet_rate_limit
 from services.tick_service import charge_tick, refund_tick, today_str
 from services.economy_v2 import roll_box_contents, tier_rank
@@ -42,6 +45,51 @@ router = APIRouter()
 
 class BoxBuyRequest(BaseModel):
     box_id: str   # basica | escuadron | batallon | ballena | ballena_plus
+    # Idempotencia (arreglo auditoría 3A): si el cliente reintenta
+    # la misma compra con la misma clave, recibe el resultado
+    # guardado sin volver a cobrar ni crear los gladiadores dos
+    # veces. Opcional: sin clave, cada llamada es una compra nueva.
+    idempotency_key: Optional[str] = None
+
+
+async def _claim_box_intent(db, wallet: str, box_id: str,
+                            idempotency_key: str):
+    """Reclama un intento de compra de caja. Devuelve None si este
+    intento es el primero (y queda marcado "processing"), o el
+    documento guardado si la clave ya se usó (resultado anterior
+    o compra en curso). El índice único (wallet, idempotency_key)
+    hace que dos reclamos simultáneos con la misma clave solo
+    pase uno."""
+    try:
+        await db.box_idempotency.insert_one({
+            "wallet_address": wallet,
+            "idempotency_key": idempotency_key,
+            "box_id": box_id,
+            "status": "processing",
+            "result": None,
+            "created_at": datetime.utcnow(),
+        })
+        return None
+    except DuplicateKeyError:
+        return await db.box_idempotency.find_one({
+            "wallet_address": wallet,
+            "idempotency_key": idempotency_key,
+        })
+
+
+async def _complete_box_intent(db, wallet: str, idempotency_key: str,
+                               result: dict):
+    await db.box_idempotency.update_one(
+        {"wallet_address": wallet, "idempotency_key": idempotency_key},
+        {"$set": {"status": "completed", "result": result}},
+    )
+
+
+async def _drop_box_intent(db, wallet: str, idempotency_key: str):
+    """Borra el intento fallido para que el cliente pueda reintentar
+    con la misma clave (el cobro ya se devolvió en el rollback)."""
+    await db.box_idempotency.delete_one({
+        "wallet_address": wallet, "idempotency_key": idempotency_key})
 
 
 def _box_view(box_id: str, box: dict) -> dict:
@@ -68,6 +116,7 @@ async def buy_box(
     req: BoxBuyRequest,
     wallet: str = Depends(get_current_user),
     _limit=Depends(wallet_rate_limit(5, 60, "boxes_buy")),
+    _guard=Depends(require_value_routes),
 ):
     """Compra una caja con $TICK y abre sus gladiadores (Lv1).
 
@@ -75,14 +124,27 @@ async def buy_box(
     si algo falla después (crear los NFTs o registrar la compra),
     se borran los gladiadores creados y se devuelve el $TICK a los
     mismos cubos de los que salió. Límite: 5/min por wallet.
+    Con idempotency_key, un reintento del mismo intento devuelve
+    el resultado guardado sin cobrar dos veces.
     """
     box = settings.BOXES.get(req.box_id)
     if not box:
         raise HTTPException(status_code=400, detail="Caja no válida")
     db = get_db()
     wallet_l = wallet.lower()
+    if req.idempotency_key:
+        prior = await _claim_box_intent(
+            db, wallet_l, req.box_id, req.idempotency_key)
+        if prior is not None:
+            if prior.get("status") == "completed" and prior.get("result"):
+                return prior["result"]
+            raise HTTPException(
+                status_code=409,
+                detail="Esa compra ya está en curso, reintenta en un momento")
     user = await db.users.find_one({"wallet_address": wallet_l})
     if not user:
+        if req.idempotency_key:
+            await _drop_box_intent(db, wallet_l, req.idempotency_key)
         raise HTTPException(status_code=404, detail="Usuario no encontrado")
 
     price = int(box["price_tick"])
@@ -127,6 +189,7 @@ async def buy_box(
             "date": today_str(),
             "price_tick": price,
             "gladiator_ids": created_ids,
+            "idempotency_key": req.idempotency_key,
             "created_at": datetime.utcnow(),
         })
 
@@ -166,6 +229,8 @@ async def buy_box(
             )
         await refund_tick(db, wallet_l,
                           charged["from_locked"], charged["from_unlocked"])
+        if req.idempotency_key:
+            await _drop_box_intent(db, wallet_l, req.idempotency_key)
         raise
 
     fresh = await db.users.find_one({"wallet_address": wallet_l})
@@ -176,7 +241,7 @@ async def buy_box(
         charged["from_locked"], charged["from_unlocked"],
         free_recruits_granted, fresh.get("best_box_tier"),
     )
-    return {
+    result = {
         "success": True,
         "box_id": req.box_id,
         "gladiators": created,
@@ -189,3 +254,6 @@ async def buy_box(
         "tick_unlocked_after": int(fresh.get("tick_unlocked", 0)),
         "best_box_tier": fresh.get("best_box_tier"),
     }
+    if req.idempotency_key:
+        await _complete_box_intent(db, wallet_l, req.idempotency_key, result)
+    return result
