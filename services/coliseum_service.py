@@ -35,9 +35,12 @@ import logging
 import uuid
 from datetime import datetime, timedelta
 
+from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
 from config import settings
+from services.kill_switch import value_routes_enabled
+from services.money import tick_to_usdt_cents
 from services.tick_service import charge_tick, ensure_tick_split, refund_tick
 from services.treasury_service import record_safe
 from database import get_db
@@ -150,46 +153,132 @@ async def _compute_standings(db, col: dict) -> list:
     return standings, pot, house, pool
 
 
+async def _credit_prize(db, col: dict, wallet: str, prize: int):
+    """Acredita un premio de coliseo ($TICK SIN CANDADO) y deja el
+    registro en el libro de pagos (coliseum_payments). El libro es
+    lo que impide pagar dos veces: su índice único
+    (coliseum_id, wallet) hace que solo un reclamo prospere."""
+    await ensure_tick_split(db, wallet)
+    await db.users.update_one(
+        {"wallet_address": wallet},
+        {"$inc": {"tick_balance": prize,
+                  "tick_unlocked": prize,
+                  "tick_bought": prize}},
+    )
+
+
 async def _pay_standings(db, col: dict):
     """Paga los premios pendientes de la tabla final y los marca como
-    pagados en el documento. Idempotente: solo paga los que aún tienen
-    paid=False. Los premios son $TICK SIN CANDADO (economía v2)."""
+    pagados en el documento. Idempotente y a prueba de carreras
+    (arreglo auditoría 3A):
+
+    - Cada premio se RECLAMA primero en el libro de pagos
+      (coliseum_payments, índice único por coliseo+wallet): dos
+      cierres simultáneos solo reclaman uno; el otro ve el reclamo
+      y no acredita nada.
+    - Un reclamo "claimed" fresco (<60 s) es otro proceso pagando
+      ahora: se salta. Un reclamo viejo ("stale", el proceso murió
+      a mitad) se retoma solo por su dueño original... en la
+      práctica se retoma con un reclamo nuevo si lleva >60 s sin
+      pasar a "paid".
+    - Tras acreditar, el pago pasa a "paid" y la entrada de la
+      tabla se marca paid=True (best-effort: el libro es la
+      fuente de verdad, no el flag).
+    Los premios son $TICK SIN CANDADO (economía v2). Con el
+    kill-switch OFF no se acredita nada.
+    """
+    if not value_routes_enabled():
+        logger.warning("coliseo %s: kill-switch OFF, premios NO "
+                       "acreditados", col["coliseum_id"])
+        return
     standings = col.get("final_standings") or []
+    now = _now()
+    stale_after = now - timedelta(seconds=60)
     for s in standings:
         if s.get("paid") or not s.get("prize"):
             continue
-        await ensure_tick_split(db, s["wallet"])
-        await db.users.update_one(
-            {"wallet_address": s["wallet"]},
-            {"$inc": {"tick_balance": s["prize"],
-                      "tick_unlocked": s["prize"],
-                      "tick_bought": s["prize"]}},
+        wallet = s["wallet"]
+        prize = int(s["prize"])
+        claim_id = uuid.uuid4().hex
+        claimed = False
+        try:
+            await db.coliseum_payments.insert_one({
+                "coliseum_id": col["coliseum_id"],
+                "wallet": wallet,
+                "prize": prize,
+                "status": "claimed",
+                "claim_id": claim_id,
+                "created_at": now,
+                "updated_at": now,
+            })
+            claimed = True
+        except DuplicateKeyError:
+            existing = await db.coliseum_payments.find_one({
+                "coliseum_id": col["coliseum_id"], "wallet": wallet})
+            if not existing:
+                continue
+            if existing.get("status") == "paid":
+                continue  # Ya pagado: no acreditar de nuevo.
+            if existing.get("updated_at") and existing["updated_at"] > stale_after:
+                continue  # Otro proceso lo está pagando ahora.
+            # Reclamo viejo (proceso muerto a mitad): retomarlo.
+            taken = await db.coliseum_payments.find_one_and_update(
+                {"coliseum_id": col["coliseum_id"], "wallet": wallet,
+                 "status": "claimed",
+                 "claim_id": existing.get("claim_id")},
+                {"$set": {"status": "claimed", "claim_id": claim_id,
+                          "updated_at": now}},
+                return_document=ReturnDocument.AFTER,
+            )
+            if not taken:
+                continue
+            claim_id = taken["claim_id"]
+            claimed = True
+        if not claimed:
+            continue
+        await _credit_prize(db, col, wallet, prize)
+        await db.coliseum_payments.update_one(
+            {"coliseum_id": col["coliseum_id"], "wallet": wallet,
+             "claim_id": claim_id},
+            {"$set": {"status": "paid", "updated_at": _now()}},
         )
-        await db.coliseums.update_one(
-            {"coliseum_id": col["coliseum_id"],
-             "final_standings.wallet": s["wallet"]},
-            {"$set": {"final_standings.$.paid": True}},
-        )
+        try:
+            await db.coliseums.update_one(
+                {"coliseum_id": col["coliseum_id"],
+                 "final_standings.wallet": wallet},
+                {"$set": {"final_standings.$.paid": True}},
+            )
+        except Exception as e:
+            logger.warning("coliseo %s: no se pudo marcar paid=True "
+                           "para %s (el libro manda): %s",
+                           col["coliseum_id"], wallet, e)
         logger.info("coliseo %s premio puesto %d wallet=%s tick=+%d",
-                    col["coliseum_id"], s["rank"], s["wallet"], s["prize"])
+                    col["coliseum_id"], s["rank"], wallet, prize)
 
 
 async def _record_house_cut(db, col: dict):
     """Registra la comisión de la casa en la tesorería (10% del pozo
-    en $TICK × 0.08 USDT), UNA sola vez por coliseo (flag
-    house_recorded en el documento). Se llama tanto al cerrar como
-    al reanudar un cierre interrumpido."""
-    if col.get("house_recorded"):
+    en $TICK × 8 centavos), UNA sola vez por coliseo (arreglo
+    auditoría 3A: el flag house_recorded se RECLAMA primero con
+    find_one_and_update condicional; dos cierres simultáneos solo
+    reclaman uno y solo ese registra la comisión). Con el
+    kill-switch OFF no se registra nada. Se llama tanto al cerrar
+    como al reanudar un cierre interrumpido."""
+    if not value_routes_enabled():
         return
+    claimed = await db.coliseums.find_one_and_update(
+        {"coliseum_id": col["coliseum_id"],
+         "house_recorded": {"$ne": True}},
+        {"$set": {"house_recorded": True}},
+        return_document=ReturnDocument.AFTER,
+    )
+    if not claimed:
+        return  # Otro proceso ya lo registró.
     house_tick = int(col.get("house_cut", 0))
     if house_tick > 0:
         await record_safe(
-            db, round(house_tick * settings.TICK_SELL_RATE, 2),
+            db, tick_to_usdt_cents(house_tick),
             "coliseum_house", col["coliseum_id"])
-    await db.coliseums.update_one(
-        {"coliseum_id": col["coliseum_id"]},
-        {"$set": {"house_recorded": True}},
-    )
 
 
 async def close_coliseum(db, col: dict, reason: str) -> dict:
@@ -198,8 +287,19 @@ async def close_coliseum(db, col: dict, reason: str) -> dict:
     tesorería, paga los premios y lo marca cerrado.
     Si ya está en 'closing' (un cierre anterior se interrumpió),
     reanuda el pago con la tabla ya guardada. Devuelve el documento
-    actualizado (o el que hay, si otro proceso lo cerró primero)."""
+    actualizado (o el que hay, si otro proceso lo cerró primero).
+
+    Kill-switch (arreglo auditoría 1): con OFF no se acredita
+    ningún premio ni la comisión de la casa. El cierre se reclama
+    igual (active → closing, con la tabla final calculada) pero se
+    queda en "closing": al volver a ON, el siguiente cierre lo
+    reanuda y paga. Si ya estaba en "closing" y sigue OFF, se
+    devuelve sin tocar nada.
+    """
     if col.get("status") == "closing":
+        if not value_routes_enabled():
+            return await db.coliseums.find_one(
+                {"coliseum_id": col["coliseum_id"]})
         # Reanudar: registrar la casa si falta, pagar lo pendiente
         # y finalizar.
         await _record_house_cut(db, col)
@@ -229,6 +329,12 @@ async def close_coliseum(db, col: dict, reason: str) -> dict:
         return await db.coliseums.find_one(
             {"coliseum_id": col["coliseum_id"]})
     col = await db.coliseums.find_one({"coliseum_id": col["coliseum_id"]})
+    if not value_routes_enabled():
+        # Economía pausada: el cierre queda en "closing" con la
+        # tabla calculada y sin pagar; se reanuda al volver a ON.
+        logger.warning("coliseo %s cerrado (%s) con kill-switch OFF: "
+                       "premios pendientes", col["coliseum_id"], reason)
+        return col
     await _record_house_cut(db, col)
     await _pay_standings(db, col)
     await db.coliseums.update_one(
@@ -250,6 +356,10 @@ async def get_or_create_active(db) -> dict:
         sort=[("created_at", -1)])
     if col and col.get("status") == "closing":
         col = await close_coliseum(db, col, col.get("closed_reason") or "expired")
+    if col and col.get("status") == "closing":
+        # Sigue en "closing" (cierre interrumpido o kill-switch OFF
+        # con premios pendientes): no crear otro activo encima.
+        return col
     if col and col.get("status") == "active":
         if col["ends_at"] <= _now():
             col = await close_coliseum(db, col, "expired")
