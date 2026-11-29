@@ -172,33 +172,48 @@ async def claim_mission(
         raise HTTPException(status_code=409, detail="Ya reclamaste esta misión hoy")
 
     # Acreditar el XP releyendo los valores justo antes (igual que
-    # en run_battle, para no pisar una forja simultánea).
-    fresh = await db.gladiators.find_one({
-        "token_id": target["token_id"],
-        "owner_wallet": wallet,
-        "is_burned": False,
-    })
-    if not fresh:
-        raise HTTPException(
-            status_code=400, detail="El gladiador ya no está disponible")
-    new_level, new_xp = add_xp(fresh["level"], fresh["xp"], reward_xp)
-    applied = await db.gladiators.update_one(
-        {"token_id": target["token_id"],
-         "owner_wallet": wallet,
-         "is_burned": False,
-         "level": fresh["level"], "xp": fresh["xp"]},
-        {"$set": {"xp": new_xp, "level": new_level,
-                  "updated_at": datetime.utcnow()}},
-    )
-    if applied.modified_count == 0:
+    # en run_battle, para no pisar una forja simultánea). Si otro
+    # cambio concurrente mueve el XP entre la lectura y la
+    # escritura, se reintenta con valores frescos (3 intentos).
+    # Si no se aplica, se borra el reclamo para que el usuario
+    # pueda reintentarlo: antes se devolvía éxito con un XP que
+    # nunca se aplicó y el día quedaba perdido.
+    new_level = new_xp = None
+    applied = False
+    for _attempt in range(3):
+        fresh = await db.gladiators.find_one({
+            "token_id": target["token_id"],
+            "owner_wallet": wallet,
+            "is_burned": False,
+        })
+        if not fresh:
+            break
+        new_level, new_xp = add_xp(fresh["level"], fresh["xp"], reward_xp)
+        res = await db.gladiators.update_one(
+            {"token_id": target["token_id"],
+             "owner_wallet": wallet,
+             "is_burned": False,
+             "level": fresh["level"], "xp": fresh["xp"]},
+            {"$set": {"xp": new_xp, "level": new_level,
+                      "updated_at": datetime.utcnow()}},
+        )
+        if res.modified_count == 1:
+            applied = True
+            break
+    if not applied:
         logger.warning(
-            "misiones: no se pudo aplicar el XP al gladiador %s "
-            "(cambio concurrente); reclamo ya registrado",
+            "misiones: no se pudo aplicar el XP al gladiador %s; "
+            "se borra el reclamo para reintento",
             target["token_id"],
         )
-        # El reclamo ya quedó registrado: no se reintenta el XP
-        # aquí (el usuario no pierde el día: el reclamo existe y
-        # el XP no se duplicará). Se devuelve lo calculado.
+        await db.mission_claims.delete_one({
+            "wallet_address": wallet,
+            "mission_id": req.mission_id,
+            "date": date,
+        })
+        raise HTTPException(
+            status_code=409,
+            detail="No se pudo aplicar el XP, reintenta el reclamo")
     logger.info(
         "misiones claim wallet=%s mision=%s xp=+%d gladiador=%s fecha=%s",
         wallet, req.mission_id, reward_xp, target["token_id"], date,
