@@ -1,44 +1,57 @@
-"""Separación $TICK comprado vs ganado + límites de venta.
+"""Separación $TICK con candado vs sin candado + límites de venta.
 
-Decisiones del usuario (2026-11-26, no negociables):
-- El $TICK comprado (con USDT) se vende libre, sin tope.
-- El $TICK ganado (batallas, misiones, bonus del pack) tiene tope
-  diario de 17/día.
-- Las tasas (1 USDT = 10 $TICK; 10 $TICK = 0.80 USDT) y los mínimos
-  no cambian.
-
-Decisión del usuario (2026-11-27): el tope diario de 17 es un
-MURO DURO (la venta normal nunca pasa de él) y la ventana mensual
-de 500 es un PROCESO APARTE: se vende solo con el endpoint
-POST /api/market/tick/sell-window (apply_window_sale), nunca
-automáticamente dentro de la venta normal.
+Decisiones del usuario (economía v2, 2026-11-28 — modelo
+modelo-numeros-tick-v2.md, aprobado por Yordi; sustituyen a las
+de 2026-11-26/27 sobre comprado/ganado):
+- $TICK CON CANDADO (`tick_locked`): lo regala la plataforma en
+  batallas automáticas gratis (1 por victoria, con tope diario por
+  tier de caja) y en el bonus del pack Recluta. Para retirarlo:
+  mínimo 20 $TICK por venta, SIN tope diario de retiro (lo que
+  farmeen al día es su tope).
+- $TICK SIN CANDADO (`tick_unlocked`): comprado con USDT o ganado
+  en batallas por $TICK (duelo con entrada, coliseo). Es el $TICK
+  que perdió otro jugador: se vende libre, sin límite.
+- Dentro del juego los dos se gastan igual (cajas, forja,
+  entradas): `charge_tick` gasta primero el de candado y luego el
+  libre (misma regla que antes, con los nombres nuevos).
+- Las tasas (1 USDT = 10 $TICK; 10 $TICK = 0.80 USDT) no cambian.
+- La ventana mensual de 500 sigue siendo un PROCESO APARTE: vende
+  solo $TICK con candado, solo con POST /api/market/tick/sell-window
+  (apply_window_sale), nunca automáticamente en la venta normal.
 
 Modelo (colección users, backfill perezoso):
-- `tick_bought`: $TICK comprado. `tick_earned`: $TICK ganado.
-  Su suma es `tick_balance` (que se mantiene como total para no
-  romper el frontend).
-- `tick_earned_sold_day` (YYYY-MM-DD) + `tick_earned_sold_today`:
-  cuánto ganado se vendió hoy (por tope diario).
-- `tick_window_month` (YYYY-MM) + `tick_window_used`: cuánto ganado
-  se vendió por ventana este mes.
-- Usuarios viejos sin estos campos: todo su saldo es ganado
-  (casi todo el $TICK en circulación se ganó jugando).
+- `tick_locked` / `tick_unlocked`: los dos cubos. Su suma es
+  `tick_balance` (que se mantiene como total para no romper nada).
+- Alias viejos `tick_earned` (= locked) y `tick_bought`
+  (= unlocked): se mantienen SINCRONIZADOS en cada escritura, para
+  que cualquier lector viejo siga viendo los valores correctos.
+- `tick_window_month` (YYYY-MM) + `tick_window_used`: cuánto
+  $TICK con candado se vendió por ventana este mes.
+- Usuarios viejos sin estos campos: todo su saldo pasa a CON
+  CANDADO (decisión 2026-11-28 17:42: el saldo actual es con
+  candado; Yordi es el único usuario hoy).
 
-Venta normal: se vende primero el comprado (libre) y luego el
-ganado solo hasta el tope diario restante (17/día, MURO DURO).
-La ventana mensual NO se toca en la venta normal: es un proceso
-aparte (apply_window_sale). Todo el débito y los contadores se
-actualizan en UNA operación atómica (update_one condicional con
-reintento si otra operación concurrente cambió el saldo: el filtro
-revalida saldo y contadores leídos).
+Venta normal: mínimo 20 $TICK; se vende primero el sin candado
+(libre) y luego el con candado. Todo el débito se actualiza en UNA
+operación atómica (update_one condicional con reintento si otra
+operación concurrente cambió el saldo: el filtro revalida saldo y
+cubos leídos).
+
+Farmeo diario (ver services/economy_v2.py para los topes por
+tier): `try_credit_farm_win` acredita 1 $TICK con candado por
+victoria solo si queda tope hoy. El contador es `farm_date`
+(YYYY-MM-DD) + `farm_locked_today`; el incremento es atómico con
+chequeo de tope en la misma operación condicional (con reintento),
+mismo patrón que el resto de este módulo.
 """
 
 from datetime import datetime
 
 from config import settings
 
-EARNED_DAILY_CAP = settings.TICK_EARNED_DAILY_SELL_CAP   # 17/día
-MONTHLY_WINDOW = settings.TICK_EARNED_MONTHLY_WINDOW      # 500/mes
+MONTHLY_WINDOW = settings.TICK_EARNED_MONTHLY_WINDOW  # 500/mes
+MIN_SALE = settings.TICK_MIN_SALE                     # 20 $TICK
+MIN_WINDOW_SALE = settings.TICK_WINDOW_MIN_SALE       # 10 $TICK
 
 MAX_RETRIES = 5
 
@@ -52,114 +65,107 @@ def month_str(now: datetime = None) -> str:
 
 
 def split_tick(user: dict) -> tuple:
-    """(comprado, ganado) con backfill perezoso para usuarios viejos.
+    """(con_candado, sin_candado) con backfill perezoso.
 
-    Si falta un campo, se deduce del saldo: todo lo que no es
-    comprado es ganado y viceversa. Si faltan los dos, todo es ganado.
+    Lee primero los campos nuevos (`tick_locked` /
+    `tick_unlocked`); si faltan, usa los alias viejos
+    (`tick_earned` / `tick_bought`); si faltan los dos, todo el
+    saldo es con candado (decisión 2026-11-28).
     """
     balance = int(user.get("tick_balance", 0))
-    bought = user.get("tick_bought")
-    earned = user.get("tick_earned")
-    if bought is None and earned is None:
-        return 0, balance
-    if bought is None:
-        bought = balance - int(earned)
-    if earned is None:
-        earned = balance - int(bought)
-    return int(bought), int(earned)
+    locked = user.get("tick_locked")
+    unlocked = user.get("tick_unlocked")
+    if locked is None:
+        locked = user.get("tick_earned")
+    if unlocked is None:
+        unlocked = user.get("tick_bought")
+    if locked is None and unlocked is None:
+        return balance, 0
+    if locked is None:
+        locked = balance - int(unlocked)
+    if unlocked is None:
+        unlocked = balance - int(locked)
+    return int(locked), int(unlocked)
 
 
-def sell_counters(user: dict, today: str = None, month: str = None) -> tuple:
-    """(ganado vendido hoy por tope, usado de ventana este mes).
+def window_counters(user: dict, month: str = None) -> int:
+    """$TICK con candado vendido por ventana este mes.
 
-    Los contadores se reinician por fecha: si el día/mes guardado no
-    es el actual, el contador vale 0 (sin escribir en la BD: el
-    reinicio se materializa en la próxima venta).
+    El contador se reinicia por mes: si el mes guardado no es el
+    actual, vale 0 (sin escribir en la BD: el reinicio se
+    materializa en la próxima venta con ventana).
     """
-    today = today or today_str()
     month = month or month_str()
-    sold_today = (
-        int(user.get("tick_earned_sold_today", 0))
-        if user.get("tick_earned_sold_day") == today else 0
-    )
-    window_used = (
+    return (
         int(user.get("tick_window_used", 0))
         if user.get("tick_window_month") == month else 0
     )
-    return sold_today, window_used
 
 
-def limits_remaining(user: dict, today: str = None, month: str = None) -> dict:
-    """Límites que le quedan al usuario hoy / este mes."""
-    sold_today, window_used = sell_counters(user, today, month)
+def limits_remaining(user: dict, month: str = None) -> dict:
+    """Límites que le quedan al usuario este mes (solo la ventana;
+    la venta normal ya no tiene tope diario desde 2026-11-28)."""
+    window_used = window_counters(user, month)
     return {
-        "earned_daily_remaining": max(0, EARNED_DAILY_CAP - sold_today),
         "window_remaining": max(0, MONTHLY_WINDOW - window_used),
     }
 
 
-def max_sellable(user: dict, today: str = None, month: str = None) -> int:
-    """Máximo $TICK vendible en la venta normal: comprado libre +
-    ganado con tope diario (MURO DURO: la ventana mensual no suma
-    aquí, es un proceso aparte)."""
-    bought, earned = split_tick(user)
-    lim = limits_remaining(user, today, month)
-    return bought + min(earned, lim["earned_daily_remaining"])
+def max_sellable(user: dict) -> int:
+    """Máximo $TICK vendible en la venta normal: todo el saldo
+    (sin candado libre + con candado sin tope diario, solo mínimo
+    de 20 por venta)."""
+    locked, unlocked = split_tick(user)
+    return locked + unlocked
 
 
-def plan_sale(user: dict, amount: int,
-              today: str = None, month: str = None) -> dict:
-    """Desglose de una venta normal: cuánto sale de comprado y
-    cuánto de ganado por tope diario (MURO DURO, sin ventana).
+def plan_sale(user: dict, amount: int) -> dict:
+    """Desglose de una venta normal: cuánto sale de sin candado
+    (libre, primero) y cuánto de con candado.
 
-    Lanza ValueError con un mensaje para el usuario si no alcanza
-    (incluye el máximo vendible por tope diario y recuerda que la
-    ventana mensual es un proceso aparte).
+    Lanza ValueError con un mensaje para el usuario si el monto es
+    menor que el mínimo de 20 $TICK o si no alcanza el saldo.
     """
-    today = today or today_str()
-    month = month or month_str()
-    bought, earned = split_tick(user)
-    lim = limits_remaining(user, today, month)
-    max_sell = bought + min(earned, lim["earned_daily_remaining"])
-    if amount > max_sell:
+    if amount < MIN_SALE:
         raise ValueError(
-            f"Solo puedes vender {max_sell} $TICK ahora: "
-            f"{bought} comprados (sin límite) y "
-            f"{max_sell - bought} ganados "
-            f"(quedan {lim['earned_daily_remaining']} del tope diario "
-            f"de {EARNED_DAILY_CAP}). La ventana mensual de "
-            f"{MONTHLY_WINDOW} $TICK es un proceso aparte: usa "
-            f"\"Usar ventana mensual\" para vender con ella"
+            f"Mínimo para vender: {MIN_SALE} $TICK"
         )
-    from_bought = min(amount, bought)
-    rest = amount - from_bought
-    from_daily = min(rest, lim["earned_daily_remaining"])
+    locked, unlocked = split_tick(user)
+    balance = locked + unlocked
+    if amount > balance:
+        raise ValueError(
+            f"Saldo $TICK insuficiente: tienes {balance} y "
+            f"quieres vender {amount}"
+        )
+    from_unlocked = min(amount, unlocked)
+    from_locked = amount - from_unlocked
     return {
-        "from_bought": from_bought,
-        "from_earned_daily": from_daily,
-        "from_earned_window": 0,
-        "earned_daily_remaining_after": lim["earned_daily_remaining"] - from_daily,
-        "window_remaining_after": lim["window_remaining"],
-        "max_sellable": max_sell,
+        "from_unlocked": from_unlocked,
+        "from_locked": from_locked,
+        "max_sellable": balance,
     }
 
 
 def plan_window_sale(user: dict, amount: int,
                      month: str = None) -> dict:
     """Desglose de una venta con ventana mensual: vende SOLO $TICK
-    ganado, contra lo que queda de ventana (500/mes). El comprado
-    NO se vende aquí (se vende libre por la venta normal).
+    CON CANDADO, contra lo que queda de ventana (500/mes). El sin
+    candado NO se vende aquí (se vende libre por la venta normal).
 
-    Lanza ValueError si no hay suficiente ganado o si el monto
-    supera la ventana restante (con el mensaje para el usuario).
+    Lanza ValueError si el monto es menor que el mínimo de 10, si
+    no hay suficiente con candado o si supera la ventana restante.
     """
     month = month or month_str()
-    bought, earned = split_tick(user)
-    lim = limits_remaining(user, month=month)
-    if amount > earned:
+    if amount < MIN_WINDOW_SALE:
         raise ValueError(
-            f"No tienes suficiente $TICK ganado: tienes {earned} y "
-            f"quieres vender {amount} con la ventana mensual"
+            f"Mínimo para vender con la ventana: {MIN_WINDOW_SALE} $TICK"
+        )
+    locked, _unlocked = split_tick(user)
+    lim = limits_remaining(user, month=month)
+    if amount > locked:
+        raise ValueError(
+            f"No tienes suficiente $TICK con candado: tienes {locked} "
+            f"y quieres vender {amount} con la ventana mensual"
         )
     if amount > lim["window_remaining"]:
         raise ValueError(
@@ -176,10 +182,11 @@ def plan_window_sale(user: dict, amount: int,
 async def ensure_tick_split(db, wallet: str, user: dict = None) -> dict:
     """Backfill de los campos de separación para usuarios viejos.
 
-    Una sola actualización atómica con pipeline: rellena lo que falta
-    con los valores actuales del documento (ganado = saldo -
-    comprado). Si los campos ya existen, no escribe nada. Devuelve
-    el documento actualizado (o el que se pasó, si ya estaba completo).
+    Una sola actualización atómica con pipeline: rellena lo que
+    falta con los valores actuales del documento (con candado =
+    saldo − sin candado; sin candado = alias viejo tick_bought o 0).
+    Si los campos ya existen, no escribe nada. Devuelve el
+    documento actualizado (o el que se pasó, si ya estaba completo).
     El filtro ($exists) hace que dos normalizaciones simultáneas no
     se pisen: solo la primera escribe. El documento devuelto excluye
     _id y nonce (igual que /me): nunca se filtra el nonce.
@@ -189,21 +196,35 @@ async def ensure_tick_split(db, wallet: str, user: dict = None) -> dict:
                                        {"_id": 0, "nonce": 0})
         if not user:
             return None
-    if user.get("tick_bought") is not None and user.get("tick_earned") is not None:
+    if user.get("tick_locked") is not None and user.get("tick_unlocked") is not None:
         return user
+    # Dos etapas: la primera calcula los cubos nuevos; la segunda
+    # sincroniza los alias viejos con esos valores ya calculados
+    # (dentro de una misma etapa $set, las referencias leen el
+    # documento original, no lo que se acaba de fijar).
     await db.users.update_one(
         {"wallet_address": wallet,
-         "$or": [{"tick_bought": {"$exists": False}},
-                 {"tick_earned": {"$exists": False}}]},
+         "$or": [{"tick_locked": {"$exists": False}},
+                 {"tick_unlocked": {"$exists": False}}]},
         [{"$set": {
-            "tick_bought": {"$ifNull": ["$tick_bought", 0]},
-            "tick_earned": {"$ifNull": ["$tick_earned", {"$subtract": [
-                "$tick_balance", {"$ifNull": ["$tick_bought", 0]}]}]},
-            "tick_earned_sold_day": {"$ifNull": ["$tick_earned_sold_day", None]},
-            "tick_earned_sold_today": {"$ifNull": ["$tick_earned_sold_today", 0]},
+            "tick_unlocked": {"$ifNull": ["$tick_unlocked",
+                                          {"$ifNull": ["$tick_bought", 0]}]},
+            "tick_locked": {"$ifNull": ["$tick_locked",
+                                        {"$subtract": [
+                                            "$tick_balance",
+                                            {"$ifNull": ["$tick_unlocked",
+                                                          {"$ifNull": ["$tick_bought", 0]}]}]}]},
             "tick_window_month": {"$ifNull": ["$tick_window_month", None]},
             "tick_window_used": {"$ifNull": ["$tick_window_used", 0]},
-        }}],
+            "farm_date": {"$ifNull": ["$farm_date", None]},
+            "farm_locked_today": {"$ifNull": ["$farm_locked_today", 0]},
+            "best_box_tier": {"$ifNull": ["$best_box_tier", None]},
+            "free_recruits_claimed": {"$ifNull": ["$free_recruits_claimed", False]},
+        }},
+         {"$set": {
+            "tick_bought": "$tick_unlocked",
+            "tick_earned": "$tick_locked",
+         }}],
     )
     return await db.users.find_one({"wallet_address": wallet},
                                    {"_id": 0, "nonce": 0})
@@ -213,57 +234,56 @@ async def apply_sale(db, wallet: str, amount: int,
                      usdt_received: float) -> dict:
     """Vende `amount` $TICK por `usdt_received` USDT.
 
-    El débito (saldo, comprado, ganado, USDT) y el contador del tope
-    diario se actualizan en UNA operación atómica: el filtro revalida
-    el saldo y los contadores leídos, así que si otra operación
-    concurrente cambió el saldo, la actualización no aplica y se
-    reintenta con valores frescos (hasta 5 veces). La ventana mensual
-    NO se toca aquí (proceso aparte: apply_window_sale).
-    Devuelve el desglose de la venta y el saldo resultante.
-    Lanza ValueError si no hay saldo o si los límites no alcanzan.
+    Mínimo 20 $TICK por venta, sin tope diario (decisión
+    2026-11-28): primero el sin candado y luego el con candado.
+    El débito (saldo, cubos, USDT) se actualiza en UNA operación
+    atómica: el filtro revalida el saldo y los cubos leídos, así
+    que si otra operación concurrente cambió el saldo, la
+    actualización no aplica y se reintenta con valores frescos
+    (hasta 5 veces). La ventana mensual NO se toca aquí (proceso
+    aparte: apply_window_sale). Devuelve el desglose de la venta
+    y el saldo resultante. Lanza ValueError si no hay saldo o si
+    el monto no cumple el mínimo.
     """
     for _ in range(MAX_RETRIES):
         user = await db.users.find_one({"wallet_address": wallet})
         if not user:
             raise ValueError("Usuario no encontrado")
-        if user.get("tick_bought") is None or user.get("tick_earned") is None:
+        if user.get("tick_locked") is None or user.get("tick_unlocked") is None:
             user = await ensure_tick_split(db, wallet, user)
         balance = int(user.get("tick_balance", 0))
         if balance < amount:
             raise ValueError("Saldo $TICK insuficiente")
-        today = today_str()
-        month = month_str()
-        plan = plan_sale(user, amount, today, month)
-        sold_today, _window_used = sell_counters(user, today, month)
-        bought, earned = split_tick(user)
+        plan = plan_sale(user, amount)
+        locked, unlocked = split_tick(user)
+        window_after = limits_remaining(user)["window_remaining"]
         res = await db.users.update_one(
             {
                 "wallet_address": wallet,
                 "tick_balance": balance,
-                "tick_bought": bought,
-                "tick_earned": earned,
-                "tick_earned_sold_day": user.get("tick_earned_sold_day"),
-                "tick_earned_sold_today": user.get("tick_earned_sold_today", 0),
+                "tick_locked": locked,
+                "tick_unlocked": unlocked,
             },
             {
                 "$inc": {
                     "tick_balance": -amount,
-                    "tick_bought": -plan["from_bought"],
-                    "tick_earned": -plan["from_earned_daily"],
+                    "tick_locked": -plan["from_locked"],
+                    "tick_unlocked": -plan["from_unlocked"],
+                    "tick_earned": -plan["from_locked"],
+                    "tick_bought": -plan["from_unlocked"],
                     "usdt_balance": usdt_received,
-                },
-                "$set": {
-                    "tick_earned_sold_day": today,
-                    "tick_earned_sold_today": sold_today + plan["from_earned_daily"],
                 },
             },
         )
         if res.modified_count == 1:
             return {
                 **plan,
+                "window_remaining_after": window_after,
                 "tick_balance_after": balance - amount,
-                "tick_bought_after": bought - plan["from_bought"],
-                "tick_earned_after": earned - plan["from_earned_daily"],
+                "tick_locked_after": locked - plan["from_locked"],
+                "tick_unlocked_after": unlocked - plan["from_unlocked"],
+                "tick_bought_after": unlocked - plan["from_unlocked"],
+                "tick_earned_after": locked - plan["from_locked"],
             }
         # Otra operación concurrente cambió el saldo: reintentar
         # con valores frescos.
@@ -272,40 +292,41 @@ async def apply_sale(db, wallet: str, amount: int,
 
 async def apply_window_sale(db, wallet: str, amount: int,
                             usdt_received: float) -> dict:
-    """Vende `amount` $TICK GANADO por `usdt_received` USDT usando
-    la ventana mensual (proceso aparte, decisión 2026-11-27). El
-    comprado NO se vende aquí.
+    """Vende `amount` $TICK CON CANDADO por `usdt_received` USDT
+    usando la ventana mensual (proceso aparte, decisión 2026-11-27).
+    El sin candado NO se vende aquí.
 
-    El débito (saldo, ganado, USDT) y el contador de la ventana se
-    actualizan en UNA operación atómica con el mismo reintento
-    optimista que apply_sale. No toca el contador del tope diario.
-    Devuelve el desglose de la venta y el saldo resultante.
-    Lanza ValueError si no hay suficiente ganado o si la ventana
-    restante no alcanza.
+    El débito (saldo, con candado, USDT) y el contador de la
+    ventana se actualizan en UNA operación atómica con el mismo
+    reintento optimista que apply_sale. Devuelve el desglose de la
+    venta y el saldo resultante. Lanza ValueError si no hay
+    suficiente con candado, si la ventana restante no alcanza o si
+    el monto no cumple el mínimo de 10.
     """
     for _ in range(MAX_RETRIES):
         user = await db.users.find_one({"wallet_address": wallet})
         if not user:
             raise ValueError("Usuario no encontrado")
-        if user.get("tick_bought") is None or user.get("tick_earned") is None:
+        if user.get("tick_locked") is None or user.get("tick_unlocked") is None:
             user = await ensure_tick_split(db, wallet, user)
         month = month_str()
         plan = plan_window_sale(user, amount, month)
-        _sold_today, window_used = sell_counters(user, month=month)
-        bought, earned = split_tick(user)
+        window_used = window_counters(user, month=month)
+        locked, unlocked = split_tick(user)
         balance = int(user.get("tick_balance", 0))
         res = await db.users.update_one(
             {
                 "wallet_address": wallet,
                 "tick_balance": balance,
-                "tick_bought": bought,
-                "tick_earned": earned,
+                "tick_locked": locked,
+                "tick_unlocked": unlocked,
                 "tick_window_month": user.get("tick_window_month"),
                 "tick_window_used": user.get("tick_window_used", 0),
             },
             {
                 "$inc": {
                     "tick_balance": -amount,
+                    "tick_locked": -amount,
                     "tick_earned": -amount,
                     "usdt_balance": usdt_received,
                 },
@@ -319,8 +340,10 @@ async def apply_window_sale(db, wallet: str, amount: int,
             return {
                 **plan,
                 "tick_balance_after": balance - amount,
-                "tick_bought_after": bought,
-                "tick_earned_after": earned - amount,
+                "tick_locked_after": locked - amount,
+                "tick_unlocked_after": unlocked,
+                "tick_bought_after": unlocked,
+                "tick_earned_after": locked - amount,
             }
         # Otra operación concurrente cambió el saldo o la ventana:
         # reintentar con valores frescos.
@@ -328,13 +351,14 @@ async def apply_window_sale(db, wallet: str, amount: int,
 
 
 async def charge_tick(db, wallet: str, cost: int):
-    """Cobra `cost` $TICK del saldo total, gastando primero el ganado
-    y luego el comprado (misma regla para forja, duelo con entrada y
-    coliseo: una sola implementación, sin duplicar la regla).
+    """Cobra `cost` $TICK del saldo total, gastando primero el CON
+    CANDADO y luego el SIN CANDADO (misma regla para forja, cajas,
+    duelo con entrada y coliseo: una sola implementación, sin
+    duplicar la regla).
 
-    Devuelve {"from_earned": int, "from_bought": int} si cobró, o
-    None si no hay saldo. La actualización es condicional: el filtro
-    revalida saldo y separación leídos, así que dos cobros
+    Devuelve {"from_locked": int, "from_unlocked": int} si cobró,
+    o None si no hay saldo. La actualización es condicional: el
+    filtro revalida saldo y cubos leídos, así que dos cobros
     simultáneos no pueden gastar el mismo $TICK dos veces; se
     reintenta hasta 3 veces y luego devuelve None (igual que saldo
     insuficiente, el llamador revierte su operación).
@@ -343,40 +367,123 @@ async def charge_tick(db, wallet: str, cost: int):
         user = await db.users.find_one({"wallet_address": wallet})
         if not user:
             return None
-        if user.get("tick_bought") is None or user.get("tick_earned") is None:
+        if user.get("tick_locked") is None or user.get("tick_unlocked") is None:
             user = await ensure_tick_split(db, wallet, user)
         balance = int(user.get("tick_balance", 0))
         if balance < cost:
             return None
-        bought, earned = split_tick(user)
-        from_earned = min(cost, earned)
-        from_bought = cost - from_earned
+        locked, unlocked = split_tick(user)
+        from_locked = min(cost, locked)
+        from_unlocked = cost - from_locked
         res = await db.users.update_one(
             {"wallet_address": wallet,
              "tick_balance": balance,
-             "tick_bought": bought,
-             "tick_earned": earned},
+             "tick_locked": locked,
+             "tick_unlocked": unlocked},
             {"$inc": {"tick_balance": -cost,
-                      "tick_earned": -from_earned,
-                      "tick_bought": -from_bought}},
+                      "tick_locked": -from_locked,
+                      "tick_unlocked": -from_unlocked,
+                      "tick_earned": -from_locked,
+                      "tick_bought": -from_unlocked}},
         )
         if res.modified_count == 1:
-            return {"from_earned": from_earned, "from_bought": from_bought}
+            return {"from_locked": from_locked, "from_unlocked": from_unlocked}
     return None
 
 
-async def refund_tick(db, wallet: str, from_earned: int, from_bought: int):
+async def refund_tick(db, wallet: str, from_locked: int, from_unlocked: int):
     """Devuelve $TICK cobrado antes, a los mismos cubos de los que
     salió (para compensar un cobro cuando la operación posterior
     falla, p. ej. no se pudo crear el duelo o el coliseo se llenó
     entre el cobro y la inscripción). Suma simple: no puede fallar
     por saldo insuficiente."""
-    total = int(from_earned) + int(from_bought)
+    total = int(from_locked) + int(from_unlocked)
     if total <= 0:
         return
     await db.users.update_one(
         {"wallet_address": wallet},
         {"$inc": {"tick_balance": total,
-                  "tick_earned": int(from_earned),
-                  "tick_bought": int(from_bought)}},
+                  "tick_locked": int(from_locked),
+                  "tick_unlocked": int(from_unlocked),
+                  "tick_earned": int(from_locked),
+                  "tick_bought": int(from_unlocked)}},
     )
+
+
+async def try_credit_farm_win(db, wallet: str, farm_cap_today: int,
+                              today: str = None) -> tuple:
+    """Acredita 1 $TICK CON CANDADO por una victoria en batalla
+    automática, SOLO si queda tope de farmeo hoy.
+
+    Devuelve (acreditado: bool, farmeado_hoy: int). El incremento
+    es atómico con chequeo de tope en la misma operación
+    condicional (con reintento, mismo patrón que charge_tick):
+    si el día guardado no es hoy, el contador se reinicia a 1 en
+    esa misma operación; si ya está en el tope, no acredita nada.
+    Con tope 0 nunca acredita.
+    """
+    today = today or today_str()
+    if farm_cap_today <= 0:
+        return False, 0
+    for _ in range(MAX_RETRIES):
+        user = await db.users.find_one({"wallet_address": wallet})
+        if not user:
+            return False, 0
+        if user.get("tick_locked") is None or user.get("tick_unlocked") is None:
+            user = await ensure_tick_split(db, wallet, user)
+        earned = (
+            int(user.get("farm_locked_today", 0))
+            if user.get("farm_date") == today else 0
+        )
+        if earned >= farm_cap_today:
+            return False, earned
+        if user.get("farm_date") != today:
+            # Nuevo día: reiniciar el contador a 1 en la misma
+            # operación (el filtro revalida que el día siga sin
+            # ser hoy: si otro proceso ya lo reinició, no aplica
+            # y se reintenta por la vía del $inc).
+            res = await db.users.update_one(
+                {"wallet_address": wallet,
+                 "farm_date": {"$ne": today}},
+                {"$set": {"farm_date": today,
+                          "farm_locked_today": 1},
+                 "$inc": {"tick_balance": 1,
+                          "tick_locked": 1,
+                          "tick_earned": 1}},
+            )
+            if res.modified_count == 1:
+                return True, 1
+            continue
+        res = await db.users.update_one(
+            {"wallet_address": wallet,
+             "farm_date": today,
+             "farm_locked_today": earned},
+            {"$inc": {"tick_balance": 1,
+                      "tick_locked": 1,
+                      "tick_earned": 1,
+                      "farm_locked_today": 1}},
+        )
+        if res.modified_count == 1:
+            return True, earned + 1
+        # Otra operación concurrente cambió el contador: reintentar
+        # con valores frescos.
+    return False, earned
+
+
+async def rollback_farm_win(db, wallet: str):
+    """Deshace UN crédito de farmeo (se usa si la batalla que lo
+    generó falla después de acreditarlo, p. ej. otra batalla
+    simultánea se llevó la última energía). Best-effort: si no
+    aplica, solo queda en el log."""
+    try:
+        res = await db.users.update_one(
+            {"wallet_address": wallet,
+             "farm_locked_today": {"$gte": 1}},
+            {"$inc": {"tick_balance": -1,
+                      "tick_locked": -1,
+                      "tick_earned": -1,
+                      "farm_locked_today": -1}},
+        )
+        return res.modified_count == 1
+    except Exception:
+        return False
