@@ -6,7 +6,7 @@ from pydantic import BaseModel
 from pymongo import ReturnDocument
 from services.auth_service import (
     generate_nonce, verify_signature, create_jwt,
-    decode_jwt, get_or_create_user, build_login_message,
+    decode_jwt, get_or_create_user, build_login_typed_data,
     is_login_message_fresh, login_message_issued_at,
 )
 from services.energy_service import refresh_energy
@@ -54,17 +54,23 @@ async def get_nonce(
     Paso 1 del login: el frontend pide un nonce para firmar con MetaMask.
     Límite: 10/min por wallet+IP.
 
-    La dirección se pasa a minúsculas ANTES de armar el mensaje: /login
+    Devuelve los datos tipados EIP-712 que el usuario firma
+    (eth_signTypedData_v4): el dominio (CandleClash, Polygon 137) y el
+    uri quedan dentro del hash firmado, así que una firma cosechada en
+    otra página no verifica aquí. Las firmas EIP-191 viejas ya no se
+    aceptan.
+
+    La dirección se pasa a minúsculas ANTES de armar los datos: /login
     la pasa a minúsculas antes de verificar la firma, así que si /nonce
     usara la dirección tal cual llega (p. ej. con checksum, mayúsculas
-    y minúsculas mezcladas), el usuario firmaría un mensaje y el
-    servidor verificaría otro distinto → "Firma inválida".
+    y minúsculas mezcladas), el usuario firmaría unos datos y el
+    servidor verificaría otros distintos → "Firma inválida".
     """
     wallet = wallet_address.lower()
     user = await get_or_create_user(wallet)
     return {
         "nonce":   user["nonce"],
-        "message": build_login_message(
+        "typedData": build_login_typed_data(
             wallet, user["nonce"], user.get("nonce_issued_at")),
     }
 
@@ -75,8 +81,8 @@ async def login(
     _limit=Depends(ip_rate_limit(30, 60, "login")),
 ):
     """
-    Paso 2: el frontend envía la firma, el servidor la verifica y emite JWT.
-    Límite: 30/min por IP.
+    Paso 2: el frontend envía la firma EIP-712, el servidor la verifica
+    y emite JWT. Límite: 30/min por IP.
 
     El consumo del nonce es ATÓMICO: primero se verifica la firma (cálculo
     puro, sin escribir) y luego se rota el nonce en una única actualización
