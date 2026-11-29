@@ -8,6 +8,7 @@ from services.auth_service import (
     generate_nonce, verify_signature, create_jwt,
     decode_jwt, get_or_create_user, build_login_typed_data,
     is_login_message_fresh, login_message_issued_at,
+    is_valid_wallet,
 )
 from services.energy_service import refresh_energy
 from services.rate_limit import ip_rate_limit, wallet_ip_rate_limit
@@ -66,6 +67,9 @@ async def get_nonce(
     y minúsculas mezcladas), el usuario firmaría unos datos y el
     servidor verificaría otros distintos → "Firma inválida".
     """
+    if not is_valid_wallet(wallet_address):
+        raise HTTPException(
+            status_code=400, detail="Dirección de wallet inválida")
     wallet = wallet_address.lower()
     user = await get_or_create_user(wallet)
     return {
@@ -94,6 +98,9 @@ async def login(
     El flujo no cambia (nonce → firma → JWT) ni el mensaje de firma.
     """
     db = get_db()
+    if not is_valid_wallet(req.wallet_address):
+        raise HTTPException(
+            status_code=400, detail="Dirección de wallet inválida")
     wallet = req.wallet_address.lower()
 
     user = await db.users.find_one({"wallet_address": wallet})
