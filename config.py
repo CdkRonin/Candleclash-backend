@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     SECRET_KEY: str = "change-this-in-production"
     JWT_ALGORITHM: str = "HS256"
     JWT_EXPIRE_MINUTES: int = 60 * 24 * 7  # 7 días
+    LOGIN_MESSAGE_MAX_AGE_MINUTES: int = 10  # el mensaje de firma caduca a los 10 min
 
     # CoinGecko
     COINGECKO_API_KEY: str = ""          # Vacío = free tier (50 req/min)
