@@ -48,6 +48,7 @@ mismo patrón que el resto de este módulo.
 from datetime import datetime
 
 from config import settings
+from services.money import ensure_usdt_cents
 
 MONTHLY_WINDOW = settings.TICK_EARNED_MONTHLY_WINDOW  # 500/mes
 MIN_SALE = settings.TICK_MIN_SALE                     # 20 $TICK
@@ -231,8 +232,11 @@ async def ensure_tick_split(db, wallet: str, user: dict = None) -> dict:
 
 
 async def apply_sale(db, wallet: str, amount: int,
-                     usdt_received: float) -> dict:
-    """Vende `amount` $TICK por `usdt_received` USDT.
+                     usdt_received_cents: int) -> dict:
+    """Vende `amount` $TICK por `usdt_received_cents` CENTAVOS de
+    USDT (arreglo auditoría 3B: el saldo interno es entero; el
+    llamador convierte de $TICK a centavos con tick_to_usdt_cents,
+    1 $TICK = 8 centavos exactos).
 
     Mínimo 20 $TICK por venta, sin tope diario (decisión
     2026-11-28): primero el sin candado y luego el con candado.
@@ -251,6 +255,7 @@ async def apply_sale(db, wallet: str, amount: int,
             raise ValueError("Usuario no encontrado")
         if user.get("tick_locked") is None or user.get("tick_unlocked") is None:
             user = await ensure_tick_split(db, wallet, user)
+        user = await ensure_usdt_cents(db, wallet, user)
         balance = int(user.get("tick_balance", 0))
         if balance < amount:
             raise ValueError("Saldo $TICK insuficiente")
@@ -271,7 +276,7 @@ async def apply_sale(db, wallet: str, amount: int,
                     "tick_unlocked": -plan["from_unlocked"],
                     "tick_earned": -plan["from_locked"],
                     "tick_bought": -plan["from_unlocked"],
-                    "usdt_balance": usdt_received,
+                    "usdt_balance": int(usdt_received_cents),
                 },
             },
         )
@@ -291,10 +296,10 @@ async def apply_sale(db, wallet: str, amount: int,
 
 
 async def apply_window_sale(db, wallet: str, amount: int,
-                            usdt_received: float) -> dict:
-    """Vende `amount` $TICK CON CANDADO por `usdt_received` USDT
-    usando la ventana mensual (proceso aparte, decisión 2026-11-27).
-    El sin candado NO se vende aquí.
+                            usdt_received_cents: int) -> dict:
+    """Vende `amount` $TICK CON CANDADO por `usdt_received_cents`
+    CENTAVOS de USDT usando la ventana mensual (proceso aparte,
+    decisión 2026-11-27). El sin candado NO se vende aquí.
 
     El débito (saldo, con candado, USDT) y el contador de la
     ventana se actualizan en UNA operación atómica con el mismo
@@ -309,6 +314,7 @@ async def apply_window_sale(db, wallet: str, amount: int,
             raise ValueError("Usuario no encontrado")
         if user.get("tick_locked") is None or user.get("tick_unlocked") is None:
             user = await ensure_tick_split(db, wallet, user)
+        user = await ensure_usdt_cents(db, wallet, user)
         month = month_str()
         plan = plan_window_sale(user, amount, month)
         window_used = window_counters(user, month=month)
@@ -328,7 +334,7 @@ async def apply_window_sale(db, wallet: str, amount: int,
                     "tick_balance": -amount,
                     "tick_locked": -amount,
                     "tick_earned": -amount,
-                    "usdt_balance": usdt_received,
+                    "usdt_balance": int(usdt_received_cents),
                 },
                 "$set": {
                     "tick_window_month": month,
