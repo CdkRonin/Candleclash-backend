@@ -41,6 +41,25 @@ Docs interactivas: http://127.0.0.1:8000/docs
 | `ALLOWED_ORIGINS` | Orígenes CORS (incl. `https://candleclash.vercel.app`) |
 | `COINGECKO_API_KEY` | Opcional (respaldo del oráculo) |
 | `NFT_CONTRACT_ADDRESS` / `TICK_CONTRACT_ADDRESS` / `MARKET_CONTRACT_ADDRESS` / `GAME_WALLET_PRIVATE_KEY` | Vacíos por ahora: sin contratos desplegados |
+| `VALUE_ROUTES_ENABLED` | Kill-switch de la economía: `true` (defecto, ON) / `false` (OFF). Acepta `true`/`1`/`yes` como ON; cualquier otro valor es OFF. Se lee en arranque; en Render, cambiar la variable reinicia el servicio. |
+
+## Kill-switch (rutas de valor)
+
+Con `VALUE_ROUTES_ENABLED=false`, las rutas que mueven valor
+devuelven HTTP 503 (`"Economía pausada: las rutas de valor están
+desactivadas temporalmente."`): compra/venta de $TICK (incl. ventana),
+listar/comprar/cancelar anuncios P2P, comprar cajas, Pack Recluta,
+duelo con entrada y entrada al coliseo. Tampoco se acreditan premios
+de coliseo ni de duelo con entrada mientras está OFF (el cierre del
+coliseo queda en `closing` y se reanuda al volver a ON). NO bloquea
+batallas gratis, duelo gratis, misiones, `/me`, GET de cajas,
+GET `/api/treasury/status` ni el oráculo.
+`GET /api/treasury/status` devuelve `value_routes_enabled: true|false`
+para que el frontend lo lea. Para apagar en producción: en el panel
+de Render, servicio Candleclash-backend → Environment →
+`VALUE_ROUTES_ENABLED=false` → Save (Render reinicia solo). Para
+encender: mismo paso con `true` (o borrar la variable: el defecto
+es ON). Ver `services/kill_switch.py`.
 
 ## Despliegue (producción)
 
@@ -75,11 +94,28 @@ corto `candleclash-backend.onrender.com` es OTRA app).
 - El Pack Recluta es beta: si no hay saldo USDT, se reclama gratis
   una sola vez (sin depósitos todavía). Cuando haya depósitos, el
   cobro de 15 USDT debe ser obligatorio (TODO en el código).
+- USDT en centavos enteros (arreglo auditoría 3B, 2026-11-29): los
+  saldos y montos USDT se guardan como enteros (centavos) dentro de
+  Mongo; la API sigue hablando en dólares en el borde (`/me`
+  devuelve `usdt_balance` en dólares). Los saldos viejos en float
+  se migran perezosamente al leerlos (`services/money.py`).
+  Tasas sin tocar: 1 USDT = 10 $TICK; 10 $TICK = 0.80 USDT.
+- Sin transacciones multi-documento: Atlas M0 (replica set) las
+  soporta, pero mongomock-motor (tests) no; por eso la atomicidad
+  se hace con reclamo atómico + libro de pagos + compensación
+  (forja, cajas con `idempotency_key`, premios de coliseo con
+  `coliseum_payments`, tesorería con evento+saldo compensados).
+  Si algún día los tests dejan mongomock, reevaluar transacciones.
+- CI con pytest (arreglo auditoría 2): `.github/workflows/ci.yml`
+  instala pytest + mongomock-motor y corre `pytest tests/ -q`.
 
 ## Límites conocidos
 
-- Sin tests automatizados en el repo (hay scripts de prueba en `/tmp`,
-  no versionados). Sin rate limiting distribuido (una sola instancia).
+- Tests automatizados en `tests/` (pytest + mongomock-motor, solo
+  desarrollo; no están en `requirements.txt`). Se corren con
+  `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest tests/ -q`
+  y la CI los corre en cada push.
+- Sin rate limiting distribuido (una sola instancia).
 - Sin contratos NFT/$TICK desplegados: `token_id` es uuid hasta que
   existan. Sin depósitos ni retiros de dinero real.
 - El oráculo usa Binance (principal) y CoinGecko (respaldo); el oro
