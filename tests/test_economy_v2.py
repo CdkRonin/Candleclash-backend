@@ -631,24 +631,123 @@ def test_duelo_practica_sigue_1v1(db):
     assert duel["gladiator_id"] == "g1"
 
 
-def test_duelo_practica_sin_tick(db):
-    # Economía v2 (coordinador, 2026-11-28): la práctica es para XP
-    # y trofeos, no farmea $TICK — el tope diario es el TOTAL de
-    # $TICK con candado que se puede ganar al día y el premio viejo
-    # de 8–30 por práctica lo esquivaba sin límite.
+def _force_rival(monkeypatch, module, vida, atq):
+    """Parchea generate_opponent en el módulo del duelo para
+    devolver un rival con vida/ataque fijos (para forzar victoria
+    o derrota sin depender del sorteo del oponente calibrado)."""
+    from models.gladiator import Gladiator
+    def fake(g, g_stats, oracle_mults):
+        rival = Gladiator(
+            token_id="npc-test", owner_wallet="system",
+            race="Humano", lineage="ADA", rarity="Cobre", level=1)
+        stats = rival.compute_stats(oracle_mults)
+        stats["vida"] = vida
+        stats["atq_fisico"] = atq
+        return rival, stats
+    monkeypatch.setattr(module, "generate_opponent", fake)
+
+
+def _play_practice_to_end(db, duel_id):
+    """Juega un duelo de práctica hasta terminar (acción attack)."""
+    import services.duel_service as d
+    d.get_db = lambda: db
+    state = None
+    for _ in range(100):
+        state = run(d.act_duel("0xabc", duel_id, "attack"))
+        if state["status"] == "finished":
+            break
+    assert state["status"] == "finished", \
+        "la práctica no terminó en 100 actos"
+    return state
+
+
+def test_duelo_practica_victoria_farmea_1_locked(db, monkeypatch):
+    # Corrección 2026-11-28: la práctica es la forma táctica del
+    # duelo 1v1 gratis; la victoria paga 1 $TICK con candado igual
+    # que la automática, dentro del mismo tope diario.
+    import services.duel_service as d
+    d.get_db = lambda: db
+    _force_rival(monkeypatch, d, vida=10, atq=1)
+    run(db.users.insert_one(make_user(locked=100, unlocked=0)))
+    _seed_gladiator(db, "g1", level=5)
+    duel = run(d.start_duel("0xabc", gladiator_id="g1", paid=False))
+    state = _play_practice_to_end(db, duel["duel_id"])
+    assert state["winner"] == "p1"
+    assert state["rewards"]["tick_reward"] == 1
+    assert state["rewards"]["tick_locked_earned"] == 1
+    assert state["rewards"]["xp_gained"] > 0
+    user = run(db.users.find_one({"wallet_address": "0xabc"}))
+    assert user["tick_locked"] == 101
+    assert user["tick_unlocked"] == 0
+    assert user["farm_locked_today"] == 1
+
+
+def test_duelo_practica_tope_compartido_con_automatica(db, monkeypatch):
+    # El tope diario es COMPARTIDO entre automática y práctica:
+    # si las 5 victorias de Básica ya se farmearon (aquí con la
+    # misma función que usa la automática), la victoria en práctica
+    # da 0 $TICK.
+    import services.duel_service as d
+    from services.tick_service import try_credit_farm_win
+    d.get_db = lambda: db
+    run(db.users.insert_one(make_user(locked=100, unlocked=0)))
+    _seed_gladiator(db, "g1", level=5)
+    for _ in range(5):
+        credited, _ = run(try_credit_farm_win(db, "0xabc", 5))
+        assert credited is True
+    _force_rival(monkeypatch, d, vida=10, atq=1)
+    duel = run(d.start_duel("0xabc", gladiator_id="g1", paid=False))
+    state = _play_practice_to_end(db, duel["duel_id"])
+    assert state["winner"] == "p1"
+    assert state["rewards"]["tick_reward"] == 0
+    assert state["rewards"]["tick_locked_earned"] == 0
+    user = run(db.users.find_one({"wallet_address": "0xabc"}))
+    assert user["tick_locked"] == 105  # 100 + 5 del tope, sin más
+    assert user["farm_locked_today"] == 5
+
+
+def test_duelo_practica_derrota_sin_tick(db, monkeypatch):
+    # Derrota en práctica: 0 $TICK, pero sí XP (la práctica da XP).
+    import services.duel_service as d
+    d.get_db = lambda: db
+    _force_rival(monkeypatch, d, vida=100000, atq=10000)
+    run(db.users.insert_one(make_user(locked=100, unlocked=0)))
+    _seed_gladiator(db, "g1", level=5)
+    duel = run(d.start_duel("0xabc", gladiator_id="g1", paid=False))
+    state = _play_practice_to_end(db, duel["duel_id"])
+    assert state["winner"] == "p2"
+    assert state["rewards"]["tick_reward"] == 0
+    assert state["rewards"]["tick_locked_earned"] == 0
+    assert state["rewards"]["xp_gained"] > 0
+    user = run(db.users.find_one({"wallet_address": "0xabc"}))
+    assert user["tick_locked"] == 100
+
+
+def test_duelo_practica_empate_sin_tick(db):
+    # Empate en práctica: 0 $TICK. Se prueba directo sobre
+    # _apply_duel_rewards con un duelo terminado en empate (el
+    # empate por rondas depende del sorteo y no se puede forzar
+    # por el flujo completo de forma determinista).
     import services.duel_service as d
     d.get_db = lambda: db
     run(db.users.insert_one(make_user(locked=100, unlocked=0)))
     _seed_gladiator(db, "g1", level=5)
-    duel = run(d.start_duel("0xabc", gladiator_id="g1", paid=False))
-    state = duel
-    for _ in range(100):
-        if state["status"] == "finished":
-            break
-        state = run(d.act_duel("0xabc", duel["duel_id"], "attack"))
-    assert state["status"] == "finished", "la práctica no terminó en 100 actos"
-    assert state["rewards"]["tick_reward"] == 0
-    assert state["rewards"]["xp_gained"] > 0
+    duel = {
+        "duel_id": "empate-test",
+        "player_wallet": "0xabc",
+        "gladiator_id": "g1",
+        "winner": "draw",
+        "paid": False,
+        "entry_tick": 0,
+        "entry_from_locked": 0,
+        "entry_from_unlocked": 0,
+        "opponent": {"race": "Humano", "lineage": "ADA",
+                     "rarity": "Cobre", "level": 1},
+        "log": [],
+        "squad": None,
+    }
+    rewards = run(d._apply_duel_rewards(db, duel))
+    assert rewards["tick_reward"] == 0
+    assert rewards["tick_locked_earned"] == 0
     user = run(db.users.find_one({"wallet_address": "0xabc"}))
-    assert user["tick_locked"] == 100  # Sin cambios: no farmeó nada
-    assert user["tick_unlocked"] == 0
+    assert user["tick_locked"] == 100
