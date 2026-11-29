@@ -2,6 +2,7 @@ from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
 from typing import List, Optional
 from routers.auth import get_current_user
+from services.kill_switch import PAUSED_DETAIL, value_routes_enabled
 from services.battle_service import run_battle, NoEnergyError
 from services.duel_service import start_duel, act_duel, get_duel
 from services.rate_limit import wallet_rate_limit
@@ -79,7 +80,11 @@ async def duel_start(
     NO da XP. Con paid=false es práctica 1v1 con `gladiator_id`:
     la victoria farmea 1 $TICK con candado dentro del mismo tope
     diario compartido con la automática (corrección 2026-11-28).
+    Con el kill-switch OFF, el duelo con entrada (paid=true)
+    responde 503; la práctica sigue funcionando.
     """
+    if req.paid and not value_routes_enabled():
+        raise HTTPException(status_code=503, detail=PAUSED_DETAIL)
     try:
         return await start_duel(wallet, req.gladiator_id, paid=req.paid,
                                 gladiator_ids=req.gladiator_ids)
