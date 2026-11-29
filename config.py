@@ -185,6 +185,45 @@ if not settings.MONGODB_URL or settings.MONGODB_URL == "mongodb+srv://user:pass@
         "(variable de entorno o .env). El placeholder del ejemplo no se permite."
     )
 
+# ── Validación del catálogo de cajas (fail-fast) ──────────────────────────
+# Arreglo auditoría run-2 (boxes-catalogue-unvalidated-config-500):
+# una entrada de BOXES incompleta o con tipos malos tumbaba el
+# catálogo (500 en GET /api/market/boxes) y la compra (KeyError).
+# El servidor no arranca con un catálogo roto: se valida aquí.
+for _box_id, _box in settings.BOXES.items():
+    if not isinstance(_box, dict):
+        raise RuntimeError(f"BOXES[{_box_id!r}] no es un dict")
+    for _key, _types in (
+        ("name", (str,)),
+        ("price_tick", (int,)),
+        ("price_usd", (int, float)),
+        ("gladiators", (int,)),
+        ("legendary_guaranteed", (int,)),
+        ("free_recruits", (bool,)),
+    ):
+        if _key not in _box or not isinstance(_box[_key], _types):
+            raise RuntimeError(
+                f"BOXES[{_box_id!r}][{_key!r}] falta o tiene tipo inválido")
+    if isinstance(_box["price_tick"], bool) or _box["price_tick"] <= 0:
+        raise RuntimeError(f"BOXES[{_box_id!r}]['price_tick'] debe ser > 0")
+    if _box["gladiators"] <= 0 or _box["legendary_guaranteed"] < 0:
+        raise RuntimeError(
+            f"BOXES[{_box_id!r}] tiene gladiators/legendary_guaranteed inválidos")
+    _ll = _box.get("legendary_lineages")
+    if _ll is not None and (
+            not isinstance(_ll, list)
+            or not all(isinstance(_x, str) for _x in _ll)):
+        raise RuntimeError(
+            f"BOXES[{_box_id!r}]['legendary_lineages'] debe ser None o "
+            f"lista de strings")
+    if _box_id not in settings.BOX_TIER_ORDER:
+        raise RuntimeError(
+            f"BOXES[{_box_id!r}] no está en BOX_TIER_ORDER")
+for _tier in settings.BOX_TIER_ORDER:
+    if _tier not in settings.FARM_CAP_BY_TIER:
+        raise RuntimeError(
+            f"FARM_CAP_BY_TIER no cubre el tier {_tier!r}")
+
 
 # ── Mapeo cripto → atributo ──────────────────────────────────────────────────
 # Cada cripto impacta UN atributo específico del NFT que la lleva como linaje.
