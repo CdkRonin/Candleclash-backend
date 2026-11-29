@@ -1,8 +1,10 @@
 """Tests de los 5 arreglos de la auditoría Cloudflare (run-1, 2026-11-29).
 
 1. Forja sin kill-switch: ascend/feed/rebirth devuelven 503 con OFF.
-2. Login sin expiración: el mensaje caduca a los 10 min
-   (LOGIN_MESSAGE_MAX_AGE_MINUTES).
+2. Login sin expiración: los datos tipados caducan a los 10 min
+   (LOGIN_MESSAGE_MAX_AGE_MINUTES) y desde 2026-11-29 el login es
+   EIP-712: una firma para otro dominio, cadena u uri no verifica, y
+   la firma EIP-191 vieja se rechaza.
 3. Compra de NFT quemado: la forja no puede quemar un listado y la
    compra rechaza un NFT quemado con 410 sin cobrar.
 4. XP de misión perdido: reintento ante cambio concurrente y
@@ -25,7 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import pytest
 from eth_account import Account
-from eth_account.messages import encode_defunct
+from eth_account.messages import encode_typed_data
 from mongomock_motor import AsyncMongoMockClient
 
 from config import settings
@@ -33,6 +35,14 @@ from config import settings
 
 def run(coro):
     return asyncio.run(coro)
+
+
+def sign_login(acct, typed_data):
+    """Firma los datos tipados EIP-712 de /nonce con la cuenta dada."""
+    enc = encode_typed_data(
+        typed_data["domain"], {"Login": typed_data["types"]["Login"]},
+        typed_data["message"])
+    return acct.sign_message(enc).signature.hex()
 
 
 def make_user(wallet="0xabc", locked=0, unlocked=0, **extra):
@@ -134,11 +144,14 @@ def test_login_fresco_por_endpoints_ok(db, client):
     r = client.get(f"/api/auth/nonce/{acct.address}")
     assert r.status_code == 200, r.text
     body = r.json()
-    assert "Emitido (UTC):" in body["message"]
-    signed = acct.sign_message(encode_defunct(text=body["message"]))
+    td = body["typedData"]
+    assert td["domain"]["name"] == "CandleClash"
+    assert td["domain"]["chainId"] == 137
+    assert td["message"]["uri"] == "https://candleclash.vercel.app"
+    assert td["message"]["wallet"] == acct.address.lower()
     r = client.post("/api/auth/login", json={
         "wallet_address": acct.address,
-        "signature": signed.signature.hex(),
+        "signature": sign_login(acct, td),
         "nonce": body["nonce"],
     })
     assert r.status_code == 200, r.text
@@ -146,7 +159,7 @@ def test_login_fresco_por_endpoints_ok(db, client):
 
 
 def test_login_expirado_400(db, client):
-    from services.auth_service import build_login_message
+    from services.auth_service import build_login_typed_data
     acct = Account.create()
     wallet = acct.address.lower()
     nonce = "nonce-viejo-123"
@@ -156,11 +169,10 @@ def test_login_expirado_400(db, client):
         "wallet_address": wallet, "nonce": nonce,
         "nonce_issued_at": issued_old,
     }))
-    msg = build_login_message(wallet, nonce, issued_old)
-    signed = acct.sign_message(encode_defunct(text=msg))
+    td = build_login_typed_data(wallet, nonce, issued_old)
     r = client.post("/api/auth/login", json={
         "wallet_address": acct.address,
-        "signature": signed.signature.hex(),
+        "signature": sign_login(acct, td),
         "nonce": nonce,
     })
     assert r.status_code == 400, r.text
@@ -168,7 +180,7 @@ def test_login_expirado_400(db, client):
 
 
 def test_login_fecha_adulterada_401(db, client):
-    from services.auth_service import build_login_message
+    from services.auth_service import build_login_typed_data
     acct = Account.create()
     wallet = acct.address.lower()
     nonce = "nonce-tamper-123"
@@ -177,14 +189,80 @@ def test_login_fecha_adulterada_401(db, client):
         "wallet_address": wallet, "nonce": nonce,
         "nonce_issued_at": issued_stored,
     }))
-    # Se firma un mensaje con otra fecha que la guardada.
+    # Se firman unos datos con otra fecha que la guardada.
     issued_other = (datetime.utcnow() - timedelta(minutes=5)).isoformat(
         timespec="seconds")
-    msg = build_login_message(wallet, nonce, issued_other)
+    td = build_login_typed_data(wallet, nonce, issued_other)
+    r = client.post("/api/auth/login", json={
+        "wallet_address": acct.address,
+        "signature": sign_login(acct, td),
+        "nonce": nonce,
+    })
+    assert r.status_code == 401, r.text
+
+
+def test_login_eip191_rechazado_401(db, client):
+    """La firma EIP-191 vieja (personal_sign sobre texto) ya no entra:
+    el servidor solo acepta EIP-712."""
+    from eth_account.messages import encode_defunct
+    acct = Account.create()
+    r = client.get(f"/api/auth/nonce/{acct.address}")
+    body = r.json()
+    # Reconstruye el mensaje EIP-191 viejo con el nonce actual.
+    msg = (
+        "CandleClash — Inicio de sesión\n"
+        "Dominio: candleclash.vercel.app\n"
+        "Esta firma es gratuita: no mueve fondos ni autoriza transacciones.\n"
+        f"Nonce: {body['nonce']}\n"
+        f"Dirección: {acct.address.lower()}\n"
+        f"Emitido (UTC): {body['typedData']['message']['issuedAt']}"
+    )
     signed = acct.sign_message(encode_defunct(text=msg))
     r = client.post("/api/auth/login", json={
         "wallet_address": acct.address,
         "signature": signed.signature.hex(),
+        "nonce": body["nonce"],
+    })
+    assert r.status_code == 401, r.text
+
+
+def test_login_uri_adulterado_401(db, client):
+    """Firma EIP-712 válida pero para otro uri: no verifica."""
+    from services.auth_service import build_login_typed_data
+    acct = Account.create()
+    wallet = acct.address.lower()
+    nonce = "nonce-uri-123"
+    issued = datetime.utcnow().isoformat(timespec="seconds")
+    run(db.users.insert_one({
+        "wallet_address": wallet, "nonce": nonce,
+        "nonce_issued_at": issued,
+    }))
+    td = build_login_typed_data(wallet, nonce, issued)
+    td["message"]["uri"] = "https://evil.example"
+    r = client.post("/api/auth/login", json={
+        "wallet_address": acct.address,
+        "signature": sign_login(acct, td),
+        "nonce": nonce,
+    })
+    assert r.status_code == 401, r.text
+
+
+def test_login_cadena_adulterada_401(db, client):
+    """Firma EIP-712 válida pero para otra cadena: no verifica."""
+    from services.auth_service import build_login_typed_data
+    acct = Account.create()
+    wallet = acct.address.lower()
+    nonce = "nonce-chain-123"
+    issued = datetime.utcnow().isoformat(timespec="seconds")
+    run(db.users.insert_one({
+        "wallet_address": wallet, "nonce": nonce,
+        "nonce_issued_at": issued,
+    }))
+    td = build_login_typed_data(wallet, nonce, issued)
+    td["domain"]["chainId"] = 1
+    r = client.post("/api/auth/login", json={
+        "wallet_address": acct.address,
+        "signature": sign_login(acct, td),
         "nonce": nonce,
     })
     assert r.status_code == 401, r.text
