@@ -1,0 +1,191 @@
+"""Cajas reales — CandleClash (economía v2, 2026-11-28).
+
+Precios en $TICK (modelo-numeros-tick-v2.md): Básica 40, Escuadrón
+100, Batallón 250, Ballena 500, Ballena+ 1000. El pago gasta
+primero el $TICK con candado y luego el sin candado (charge_tick).
+
+Contenido (sorteos reales con RARITY_ROLL/LINEAGE_TIER_ROLL de
+config.py, misma lógica que el pack Recluta): los gladiadores
+nacen en Lv1. Los legendarios garantizados tienen rareza
+Legendario directa (Ballena: linaje aleatorio uniforme;
+Ballena+: linaje BTC o ETH al azar).
+
+Los 2 reclutas gratis SOLO en la primera compra de una caja
+desde $10 (una vez por cuenta): el flag `free_recruits_claimed`
+se marca al comprar y los reclutas se canjean luego con el mint
+gratis (POST /api/gladiators/mint), no se crean aquí.
+
+Cada compra queda en la colección box_purchases (wallet, box_id,
+fecha, gladiadores creados): es lo que verifica la misión diaria
+'boxes'. La compra actualiza también `best_box_tier` del usuario
+(solo sube: la mejor caja marca el tope diario de farmeo).
+"""
+import logging
+import uuid
+from datetime import datetime
+
+from fastapi import APIRouter, HTTPException, Depends
+from pydantic import BaseModel
+
+from routers.auth import get_current_user
+from services.rate_limit import wallet_rate_limit
+from services.tick_service import charge_tick, refund_tick, today_str
+from services.economy_v2 import roll_box_contents, tier_rank
+from database import get_db
+from config import settings
+from models.gladiator import Gladiator
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter()
+
+
+class BoxBuyRequest(BaseModel):
+    box_id: str   # basica | escuadron | batallon | ballena | ballena_plus
+
+
+def _box_view(box_id: str, box: dict) -> dict:
+    return {
+        "box_id": box_id,
+        "name": box["name"],
+        "price_tick": box["price_tick"],
+        "price_usd": box["price_usd"],
+        "gladiators": box["gladiators"],
+        "legendary_guaranteed": box["legendary_guaranteed"],
+        "legendary_lineages": box.get("legendary_lineages"),
+        "free_recruits": box["free_recruits"],
+    }
+
+
+@router.get("/boxes")
+async def list_boxes():
+    """Catálogo de cajas reales con precios en $TICK y contenido."""
+    return {"boxes": [_box_view(bid, b) for bid, b in settings.BOXES.items()]}
+
+
+@router.post("/boxes/buy")
+async def buy_box(
+    req: BoxBuyRequest,
+    wallet: str = Depends(get_current_user),
+    _limit=Depends(wallet_rate_limit(5, 60, "boxes_buy")),
+):
+    """Compra una caja con $TICK y abre sus gladiadores (Lv1).
+
+    Atómico por pasos con rollback: primero se cobra (charge_tick);
+    si algo falla después (crear los NFTs o registrar la compra),
+    se borran los gladiadores creados y se devuelve el $TICK a los
+    mismos cubos de los que salió. Límite: 5/min por wallet.
+    """
+    box = settings.BOXES.get(req.box_id)
+    if not box:
+        raise HTTPException(status_code=400, detail="Caja no válida")
+    db = get_db()
+    wallet_l = wallet.lower()
+    user = await db.users.find_one({"wallet_address": wallet_l})
+    if not user:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado")
+
+    price = int(box["price_tick"])
+    charged = await charge_tick(db, wallet_l, price)
+    if charged is None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Necesitas {price} $TICK para comprar la caja {box['name']}",
+        )
+
+    created_ids = []
+    created = []
+    flag_set = False
+    try:
+        contents = roll_box_contents(req.box_id)
+        for c in contents:
+            g = Gladiator(
+                token_id=str(uuid.uuid4()),
+                owner_wallet=wallet_l,
+                race=c["race"],
+                lineage=c["lineage"],
+                rarity=c["rarity"],
+                level=1,
+                xp=0,
+                rebirths=0,
+            )
+            doc = g.model_dump()
+            await db.gladiators.insert_one(doc)
+            created_ids.append(doc["token_id"])
+            created.append({
+                "token_id": doc["token_id"],
+                "race": c["race"],
+                "lineage": c["lineage"],
+                "rarity": c["rarity"],
+                "level": 1,
+            })
+
+        # Registrar la compra (la verifica la misión 'boxes').
+        await db.box_purchases.insert_one({
+            "wallet_address": wallet_l,
+            "box_id": req.box_id,
+            "date": today_str(),
+            "price_tick": price,
+            "gladiator_ids": created_ids,
+            "created_at": datetime.utcnow(),
+        })
+
+        # Mejor caja: solo sube (la mejor marca el tope de farmeo).
+        current_tier = user.get("best_box_tier")
+        if tier_rank(req.box_id) > tier_rank(current_tier):
+            await db.users.update_one(
+                {"wallet_address": wallet_l},
+                {"$set": {"best_box_tier": req.box_id}},
+            )
+            current_tier = req.box_id
+
+        # 2 reclutas gratis: solo la primera compra desde $10.
+        free_recruits_granted = False
+        if box["free_recruits"] and not user.get("free_recruits_claimed"):
+            marked = await db.users.update_one(
+                {"wallet_address": wallet_l,
+                 "free_recruits_claimed": {"$ne": True}},
+                {"$set": {"free_recruits_claimed": True}},
+            )
+            if marked.modified_count == 1:
+                flag_set = True
+                free_recruits_granted = True
+    except Exception:
+        # Rollback: borrar los gladiadores creados, devolver el
+        # $TICK y quitar el flag de reclutas si se llegó a marcar.
+        if created_ids:
+            await db.gladiators.delete_many(
+                {"token_id": {"$in": created_ids}})
+        await db.box_purchases.delete_many(
+            {"wallet_address": wallet_l, "box_id": req.box_id,
+             "gladiator_ids": created_ids})
+        if flag_set:
+            await db.users.update_one(
+                {"wallet_address": wallet_l},
+                {"$set": {"free_recruits_claimed": False}},
+            )
+        await refund_tick(db, wallet_l,
+                          charged["from_locked"], charged["from_unlocked"])
+        raise
+
+    fresh = await db.users.find_one({"wallet_address": wallet_l})
+    logger.info(
+        "caja comprada wallet=%s caja=%s gladiadores=%d tick=-%d "
+        "(locked=%d unlocked=%d) reclutas=%s mejor_caja=%s",
+        wallet_l, req.box_id, len(created), price,
+        charged["from_locked"], charged["from_unlocked"],
+        free_recruits_granted, fresh.get("best_box_tier"),
+    )
+    return {
+        "success": True,
+        "box_id": req.box_id,
+        "gladiators": created,
+        "free_recruits_granted": free_recruits_granted,
+        "tick_spent": {
+            "from_locked": charged["from_locked"],
+            "from_unlocked": charged["from_unlocked"],
+        },
+        "tick_locked_after": int(fresh.get("tick_locked", 0)),
+        "tick_unlocked_after": int(fresh.get("tick_unlocked", 0)),
+        "best_box_tier": fresh.get("best_box_tier"),
+    }
