@@ -69,13 +69,28 @@ async def refresh_energy(db, wallet: str, now: datetime = None) -> dict:
         return {"energy": settings.ENERGY_MAX, "minutes_to_next": 0,
                 "energy_updated_at": now or datetime.utcnow()}
     state = compute_energy(user, now)
-    await db.users.update_one(
-        {"wallet_address": wallet.lower()},
+    # Arreglo auditoría run-2 NV (energy stale $set): el $set era
+    # incondicional, así que una batalla que gastaba la energía entre
+    # la lectura y la escritura quedaba deshecha (la energía volvía).
+    # El $set ahora es condicional sobre la energía leída; si otro
+    # escritor la movió, se re-lee y se devuelve el estado fresco
+    # (sin escribir el valor viejo). Sin campo energy (usuario viejo),
+    # no hay carrera posible (el gasto con $inc exige el campo) y se
+    # escribe como antes.
+    energy_filter = {"wallet_address": wallet.lower()}
+    if user.get("energy") is not None:
+        energy_filter["energy"] = user["energy"]
+    res = await db.users.update_one(
+        energy_filter,
         {"$set": {
             "energy": state["energy"],
             "energy_updated_at": state["energy_updated_at"],
         }},
     )
+    if res.modified_count == 0 and user.get("energy") is not None:
+        fresh = await db.users.find_one({"wallet_address": wallet.lower()})
+        if fresh is not None:
+            state = compute_energy(fresh, now)
     return {"energy": state["energy"], "minutes_to_next": state["minutes_to_next"],
             "energy_updated_at": state["energy_updated_at"]}
 
