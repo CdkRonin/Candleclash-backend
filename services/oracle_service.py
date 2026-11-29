@@ -32,6 +32,41 @@ class OracleService:
         return dict(_oracle_cache) if _oracle_cache else {k: 1.0 for k in CRYPTO_ATTRIBUTE_MAP}
 
     @staticmethod
+    async def get_multipliers_with_meta() -> dict:
+        """Multiplicadores + señal de frescura (arreglo auditoría
+        run-2, oracle-multipliers-stale): antes /multipliers servía
+        la cache en memoria sin decir de cuándo era, así que un
+        oráculo muerto se veía igual que uno vivo. `stale` es True
+        si la última actualización tiene más de
+        ORACLE_REFRESH_SECONDS. Si la cache está vacía o vieja, se
+        intenta el snapshot de Mongo (oracle_current) antes de
+        servir 1.0 por defecto."""
+        global _oracle_cache
+        mults = dict(_oracle_cache) if _oracle_cache else {}
+        last = _last_update
+        stale = True
+        if last is not None:
+            age = (datetime.utcnow() - last).total_seconds()
+            stale = age > settings.ORACLE_REFRESH_SECONDS
+        if (not mults or stale):
+            db = get_db()
+            if db is not None:
+                try:
+                    good = await OracleService._last_good_multipliers(db)
+                    if good:
+                        mults = good
+                except Exception as e:
+                    print(f"[Oracle] ⚠ No se pudo leer el snapshot "
+                          f"para /multipliers/meta: {e}")
+        if not mults:
+            mults = {k: 1.0 for k in CRYPTO_ATTRIBUTE_MAP}
+        return {
+            "multipliers": mults,
+            "last_updated_at": last.isoformat() + "Z" if last else None,
+            "stale": stale,
+        }
+
+    @staticmethod
     async def _fetch_binance(base_url: str) -> dict:
         """
         Llama a Binance (ticker 24h) para los 15 linajes (XAU vía
@@ -104,19 +139,32 @@ class OracleService:
             resp.raise_for_status()
             data = resp.json()
 
+        # Arreglo auditoría run-2 (oracle-coingecko-unvalidated):
+        # si CoinGecko responde con una lista, un string de error o
+        # cualquier cosa que no sea un dict, data.items() reventaba
+        # con AttributeError y tumbaba el fallback entero.
+        if not isinstance(data, dict):
+            raise ValueError(
+                f"CoinGecko devolvió una respuesta inesperada: "
+                f"{type(data).__name__}")
         result = {}
         reverse_map = {v: k for k, v in COINGECKO_IDS.items()}
         for cg_id, values in data.items():
             symbol = reverse_map.get(cg_id)
-            if symbol:
-                # CoinGecko puede devolver null en usd/usd_24h_change cuando no
-                # tiene dato para ese activo (o tras un rate-limit parcial).
-                # .get() con default NO protege de un null explícito: lo dejamos
-                # como None y es refresh() quien decide saltar ese cripto.
-                result[symbol] = {
-                    "price":      values.get("usd"),
-                    "change_24h": values.get("usd_24h_change"),
-                }
+            if not symbol:
+                continue
+            if not isinstance(values, dict):
+                print(f"[Oracle] ⚠ CoinGecko: {cg_id} sin datos "
+                      f"válidos ({type(values).__name__}); se salta")
+                continue
+            # CoinGecko puede devolver null en usd/usd_24h_change cuando no
+            # tiene dato para ese activo (o tras un rate-limit parcial).
+            # .get() con default NO protege de un null explícito: lo dejamos
+            # como None y es refresh() quien decide saltar ese cripto.
+            result[symbol] = {
+                "price":      values.get("usd"),
+                "change_24h": values.get("usd_24h_change"),
+            }
         return result
 
     @staticmethod
