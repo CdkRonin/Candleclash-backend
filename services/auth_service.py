@@ -89,12 +89,21 @@ async def get_or_create_user(wallet_address: str) -> dict:
         user = {
             "wallet_address": wallet,
             "tick_balance":   0,
-            "tick_bought":    0,     # $TICK comprado con USDT (venta libre)
-            "tick_earned":    0,     # $TICK ganado jugando (tope diario + ventana)
-            "tick_earned_sold_day":   None,
-            "tick_earned_sold_today": 0,
+            "tick_locked":    0,     # $TICK con candado (farmeado; retiro mín. 20)
+            "tick_unlocked":  0,     # $TICK sin candado (comprado o ganado en duelo/coliseo)
+            "tick_bought":    0,     # Alias viejo de tick_unlocked (sincronizado)
+            "tick_earned":    0,     # Alias viejo de tick_locked (sincronizado)
             "tick_window_month":      None,
             "tick_window_used":       0,
+            # Farmeo diario (economía v2): día UTC + $TICK con candado
+            # farmeado hoy. El tope lo marca la mejor caja (ver
+            # services/economy_v2.py).
+            "farm_date":              None,
+            "farm_locked_today":      0,
+            # Mejor caja comprada (null si ninguna) y reclutas gratis
+            # (solo al comprar una caja desde $10, una vez por cuenta).
+            "best_box_tier":          None,
+            "free_recruits_claimed":  False,
             "usdt_balance":   0,
             "trophies":       0,
             "league":         "Liga Bronce",
