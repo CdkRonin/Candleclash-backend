@@ -6,6 +6,16 @@ from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
 from pymongo import ReturnDocument
 from routers.auth import get_current_user
+from services.kill_switch import require_value_routes
+from services.money import (
+    cents_to_dollars,
+    dollars_to_cents,
+    ensure_usdt_cents,
+    fee_cents,
+    tick_to_usdt_cents,
+    usdt_cents_of,
+    usdt_cents_to_tick,
+)
 from services.rate_limit import wallet_rate_limit
 from services.tick_service import (
     apply_sale, apply_window_sale, ensure_tick_split,
@@ -29,15 +39,23 @@ router = APIRouter()
 
 class ListingCreate(BaseModel):
     gladiator_id: str
-    price_usdt:   float
+    price_usdt:   float   # Dólares en el borde; dentro se guarda en centavos
 
 
 class BuyTick(BaseModel):
-    usdt_amount: float
+    usdt_amount: float    # Dólares en el borde; dentro se guarda en centavos
 
 
 class SellTick(BaseModel):
     tick_amount: int
+
+
+def _listing_price_cents(listing: dict) -> int:
+    """Precio de un anuncio en centavos (campo nuevo; si falta,
+    se convierte del precio viejo en dólares)."""
+    if listing.get("price_usdt_cents") is not None:
+        return int(listing["price_usdt_cents"])
+    return dollars_to_cents(listing.get("price_usdt", 0))
 
 
 @router.get("/listings")
@@ -49,6 +67,7 @@ async def get_listings():
     endpoint devolvía 500 en cuanto había un anuncio real). Se
     devuelve listing_id como string y el snapshot limpio, con los
     computed_stats del oráculo para que el frontend no recalcule.
+    El precio se devuelve en dólares (contrato estable).
     """
     db = get_db()
     oracle_mults = {}
@@ -75,7 +94,7 @@ async def get_listings():
             "listing_id":    str(d["_id"]),
             "gladiator_id":  d["gladiator_id"],
             "seller_wallet": d["seller_wallet"],
-            "price_usdt":    d["price_usdt"],
+            "price_usdt":    cents_to_dollars(_listing_price_cents(d)),
             "status":        d["status"],
             "created_at":    created.isoformat() if hasattr(created, "isoformat") else created,
             "nft_snapshot":  snap,
@@ -88,11 +107,15 @@ async def list_nft(
     req: ListingCreate,
     wallet: str = Depends(get_current_user),
     _limit=Depends(wallet_rate_limit(20, 60, "market")),
+    _guard=Depends(require_value_routes),
 ):
     """Publica un NFT a la venta. El NFT se marca como is_listed=True.
     La marca es condicional (solo si sigue sin listar): dos listados
-    simultáneos del mismo NFT solo crean un anuncio."""
-    if req.price_usdt < 0.10:
+    simultáneos del mismo NFT solo crean un anuncio. El precio se
+    guarda en centavos enteros (price_usdt_cents); price_usdt en
+    dólares se mantiene por compatibilidad de lectura."""
+    price_cents = dollars_to_cents(req.price_usdt)
+    if price_cents < 10:
         raise HTTPException(status_code=400, detail="Precio mínimo: 0.10 USDT")
     db = get_db()
     nft = await db.gladiators.find_one({
@@ -115,7 +138,8 @@ async def list_nft(
     listing = {
         "gladiator_id": req.gladiator_id,
         "seller_wallet": wallet,
-        "price_usdt":   round(req.price_usdt, 2),
+        "price_usdt":   cents_to_dollars(price_cents),
+        "price_usdt_cents": price_cents,
         "nft_snapshot": nft,   # Snapshot del NFT al momento de listar
         "status":       "active",
         "created_at":   datetime.utcnow(),
@@ -123,7 +147,7 @@ async def list_nft(
     result = await db.market_listings.insert_one(listing)
     logger.info(
         "market list wallet=%s gladiador=%s precio=%.2f USDT listing=%s",
-        wallet, req.gladiator_id, listing["price_usdt"],
+        wallet, req.gladiator_id, cents_to_dollars(price_cents),
         str(result.inserted_id),
     )
     return {"listing_id": str(result.inserted_id)}
@@ -134,6 +158,7 @@ async def buy_nft(
     listing_id: str,
     wallet: str = Depends(get_current_user),
     _limit=Depends(wallet_rate_limit(20, 60, "market")),
+    _guard=Depends(require_value_routes),
 ):
     """Compra un NFT listado.
 
@@ -142,7 +167,9 @@ async def buy_nft(
     reclama, el otro recibe 404. Después se cobra al comprador con $inc
     condicional (saldo >= precio) y se transfiere el NFT con filtro de
     vendedor+listado. Si algo falla tras el reclamo, se devuelve el
-    anuncio a activo y se reembolsa lo cobrado.
+    anuncio a activo y se reembolsa lo cobrado. Todos los montos USDT
+    son centavos enteros (arreglo auditoría 3B); la respuesta sigue
+    en dólares.
     """
     from bson import ObjectId
     from bson.errors import InvalidId
@@ -173,14 +200,21 @@ async def buy_nft(
         await _rollback_listing()
         raise HTTPException(status_code=400, detail="No puedes comprar tu propio NFT")
 
-    platform_fee = round(listing["price_usdt"] * settings.MARKET_FEE_PCT, 2)
-    seller_receives = round(listing["price_usdt"] - platform_fee, 2)
+    price_cents = _listing_price_cents(listing)
+    platform_fee_cents = fee_cents(price_cents)
+    seller_receives_cents = price_cents - platform_fee_cents
+
+    # Migrar saldos legados (float en dólares) a centavos antes de
+    # comparar/cobrar: si no, el filtro $gte compararía dólares
+    # contra centavos.
+    await ensure_usdt_cents(db, wallet)
+    await ensure_usdt_cents(db, listing["seller_wallet"])
 
     # 2) Cobrar al comprador (solo si el saldo cubre).
     charged = await db.users.update_one(
         {"wallet_address": wallet,
-         "usdt_balance": {"$gte": listing["price_usdt"]}},
-        {"$inc": {"usdt_balance": -listing["price_usdt"]}},
+         "usdt_balance": {"$gte": price_cents}},
+        {"$inc": {"usdt_balance": -price_cents}},
     )
     if charged.modified_count == 0:
         await _rollback_listing()
@@ -189,7 +223,7 @@ async def buy_nft(
     # 3) Pagar al vendedor.
     await db.users.update_one(
         {"wallet_address": listing["seller_wallet"]},
-        {"$inc": {"usdt_balance": seller_receives}},
+        {"$inc": {"usdt_balance": seller_receives_cents}},
     )
 
     # 4) Transferir el NFT (revalidando vendedor y listado).
@@ -209,11 +243,11 @@ async def buy_nft(
         )
         await db.users.update_one(
             {"wallet_address": wallet},
-            {"$inc": {"usdt_balance": listing["price_usdt"]}},
+            {"$inc": {"usdt_balance": price_cents}},
         )
         await db.users.update_one(
             {"wallet_address": listing["seller_wallet"]},
-            {"$inc": {"usdt_balance": -seller_receives}},
+            {"$inc": {"usdt_balance": -seller_receives_cents}},
         )
         await _rollback_listing()
         raise HTTPException(
@@ -224,11 +258,13 @@ async def buy_nft(
         "market buy comprador=%s vendedor=%s gladiador=%s pagado=%.2f "
         "USDT fee=%.2f listing=%s",
         wallet, listing["seller_wallet"], listing["gladiator_id"],
-        listing["price_usdt"], platform_fee, listing_id,
+        cents_to_dollars(price_cents),
+        cents_to_dollars(platform_fee_cents), listing_id,
     )
     # La comisión del 5% va a la tesorería (economía v2).
-    await record_safe(db, platform_fee, "market_fee", listing_id)
-    return {"success": True, "paid": listing["price_usdt"], "platform_fee": platform_fee}
+    await record_safe(db, platform_fee_cents, "market_fee", listing_id)
+    return {"success": True, "paid": cents_to_dollars(price_cents),
+            "platform_fee": cents_to_dollars(platform_fee_cents)}
 
 
 @router.delete("/listings/{listing_id}")
@@ -236,6 +272,7 @@ async def cancel_listing(
     listing_id: str,
     wallet: str = Depends(get_current_user),
     _limit=Depends(wallet_rate_limit(20, 60, "market")),
+    _guard=Depends(require_value_routes),
 ):
     """Cancela un anuncio propio.
 
@@ -300,33 +337,38 @@ async def buy_tick(
     req: BuyTick,
     wallet: str = Depends(get_current_user),
     _limit=Depends(wallet_rate_limit(20, 60, "market")),
+    _guard=Depends(require_value_routes),
 ):
     """Compra $TICK con USDT a precio fijo. El cobro es condicional
     (saldo >= importe): dos compras simultáneas no pueden gastar el
     mismo USDT dos veces. El $TICK comprado va a `tick_unlocked`
     (sin candado): se vende libre, sin tope (ver
-    services/tick_service.py). El USDT gastado va a la tesorería."""
-    if req.usdt_amount < 0.10:
+    services/tick_service.py). El USDT gastado va a la tesorería.
+    Tasa sin tocar: 1 USDT = 10 $TICK (10 centavos = 1 $TICK)."""
+    usdt_cents = dollars_to_cents(req.usdt_amount)
+    if usdt_cents < 10:
         raise HTTPException(status_code=400, detail="Mínimo 0.10 USDT")
     db = get_db()
-    tick_received = int(req.usdt_amount * settings.TICK_BUY_RATE)
+    tick_received = usdt_cents_to_tick(usdt_cents)
     await ensure_tick_split(db, wallet)
+    await ensure_usdt_cents(db, wallet)
     res = await db.users.update_one(
         {"wallet_address": wallet,
-         "usdt_balance": {"$gte": req.usdt_amount}},
-        {"$inc": {"usdt_balance": -req.usdt_amount,
+         "usdt_balance": {"$gte": usdt_cents}},
+        {"$inc": {"usdt_balance": -usdt_cents,
                   "tick_balance": tick_received,
                   "tick_unlocked": tick_received,
                   "tick_bought": tick_received}},
     )
     if res.modified_count == 0:
         raise HTTPException(status_code=400, detail="Saldo USDT insuficiente")
-    await record_safe(db, round(req.usdt_amount, 2), "tick_buy", wallet)
+    await record_safe(db, usdt_cents, "tick_buy", wallet)
     logger.info(
         "market tick/buy wallet=%s usdt=%.2f tick=+%d (sin candado)",
-        wallet, req.usdt_amount, tick_received,
+        wallet, cents_to_dollars(usdt_cents), tick_received,
     )
-    return {"tick_received": tick_received, "usdt_spent": req.usdt_amount}
+    return {"tick_received": tick_received,
+            "usdt_spent": cents_to_dollars(usdt_cents)}
 
 
 @router.post("/tick/sell")
@@ -334,6 +376,7 @@ async def sell_tick(
     req: SellTick,
     wallet: str = Depends(get_current_user),
     _limit=Depends(wallet_rate_limit(20, 60, "market")),
+    _guard=Depends(require_value_routes),
 ):
     """Vende $TICK por USDT con fee del 20%.
 
@@ -344,26 +387,27 @@ async def sell_tick(
     services/tick_service.py). El débito se actualiza en una sola
     operación atómica (apply_sale). El USDT pagado sale de la
     tesorería. La respuesta trae window_remaining solo como dato
-    informativo (la venta normal no la usa ni la toca)."""
+    informativo (la venta normal no la usa ni la toca). Tasa sin
+    tocar: 10 $TICK = 0.80 USDT (1 $TICK = 8 centavos exactos)."""
     if req.tick_amount < settings.TICK_MIN_SALE:
         raise HTTPException(
             status_code=400,
             detail=f"Mínimo {settings.TICK_MIN_SALE} $TICK")
     db = get_db()
-    usdt_received = round(req.tick_amount * settings.TICK_SELL_RATE, 2)
+    usdt_cents = tick_to_usdt_cents(req.tick_amount)
     try:
-        result = await apply_sale(db, wallet, req.tick_amount, usdt_received)
+        result = await apply_sale(db, wallet, req.tick_amount, usdt_cents)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    await record_safe(db, -usdt_received, "tick_sell", wallet)
+    await record_safe(db, -usdt_cents, "tick_sell", wallet)
     logger.info(
         "market tick/sell wallet=%s tick=-%d usdt=+%.2f "
         "(unlocked=%d locked=%d)",
-        wallet, req.tick_amount, usdt_received,
+        wallet, req.tick_amount, cents_to_dollars(usdt_cents),
         result["from_unlocked"], result["from_locked"],
     )
     return {
-        "usdt_received": usdt_received,
+        "usdt_received": cents_to_dollars(usdt_cents),
         "tick_sold": req.tick_amount,
         "from_unlocked": result["from_unlocked"],
         "from_locked": result["from_locked"],
@@ -381,6 +425,7 @@ async def sell_tick_window(
     req: SellTick,
     wallet: str = Depends(get_current_user),
     _limit=Depends(wallet_rate_limit(20, 60, "market")),
+    _guard=Depends(require_value_routes),
 ):
     """Vende $TICK CON CANDADO por USDT con fee del 20%, usando la
     ventana mensual (proceso aparte, decisión 2026-11-27).
@@ -396,21 +441,21 @@ async def sell_tick_window(
             status_code=400,
             detail=f"Mínimo {settings.TICK_WINDOW_MIN_SALE} $TICK")
     db = get_db()
-    usdt_received = round(req.tick_amount * settings.TICK_SELL_RATE, 2)
+    usdt_cents = tick_to_usdt_cents(req.tick_amount)
     try:
         result = await apply_window_sale(db, wallet, req.tick_amount,
-                                         usdt_received)
+                                         usdt_cents)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    await record_safe(db, -usdt_received, "tick_sell_window", wallet)
+    await record_safe(db, -usdt_cents, "tick_sell_window", wallet)
     logger.info(
         "market tick/sell-window wallet=%s tick=-%d usdt=+%.2f "
         "(ventana=%d restante=%d)",
-        wallet, req.tick_amount, usdt_received,
+        wallet, req.tick_amount, cents_to_dollars(usdt_cents),
         result["from_earned_window"], result["window_remaining_after"],
     )
     return {
-        "usdt_received": usdt_received,
+        "usdt_received": cents_to_dollars(usdt_cents),
         "tick_sold": req.tick_amount,
         "sold_from_earned_window": result["from_earned_window"],
         "window_remaining": result["window_remaining_after"],
@@ -424,6 +469,7 @@ async def sell_tick_window(
 async def claim_starter_pack(
     wallet: str = Depends(get_current_user),
     _limit=Depends(wallet_rate_limit(5, 60, "pack")),
+    _guard=Depends(require_value_routes),
 ):
     """Paquete Recluta — PRIMERA VEZ, 1 por cuenta.
 
@@ -432,13 +478,17 @@ async def claim_starter_pack(
     El reclamo es atómico: find_one_and_update con
     starter_pack_claimed != True, así dos reclamos simultáneos no
     pueden colarse. Si ya lo reclamó, 403.
-    Cobro: 15 USDT del saldo del servidor si lo tiene. Si no lo tiene,
-    se permite el reclamo UNA vez como beta (todavía no hay depósitos
-    de donde cobrar) y queda en el log.
+    Cobro: 15 USDT (1500 centavos) del saldo del servidor si lo tiene.
+    Si no lo tiene, se permite el reclamo UNA vez como beta (todavía
+    no hay depósitos de donde cobrar) y queda en el log.
     TODO(depósitos): cuando existan depósitos, el reclamo beta debe
     desaparecer y el cobro de 15 USDT debe ser obligatorio.
+    Si algo falla a mitad, se revierte TODO: reclamo, NFTs creados
+    y USDT cobrado (arreglo auditoría 3A: antes el USDT cobrado no
+    se devolvía en el rollback).
     """
     db = get_db()
+    pack_price_cents = dollars_to_cents(settings.PACK_RECLUTA_PRICE_USDT)
     user = await db.users.find_one_and_update(
         {"wallet_address": wallet.lower(), "starter_pack_claimed": {"$ne": True}},
         {"$set": {"starter_pack_claimed": True}},
@@ -450,22 +500,31 @@ async def claim_starter_pack(
     # El bonus de 100 $TICK es CON CANDADO (ver services/tick_service.py):
     # se acredita a tick_locked, no a tick_unlocked.
     user = await ensure_tick_split(db, wallet.lower(), user)
+    user = await ensure_usdt_cents(db, wallet.lower(), user)
 
     created_ids = []
+    charged_cents = 0
     try:
         # Cobro si hay saldo; si no, reclamo beta (sin depósitos aún).
-        charged_usdt = 0.0
-        if user.get("usdt_balance", 0) >= settings.PACK_RECLUTA_PRICE_USDT:
-            await db.users.update_one(
-                {"wallet_address": wallet.lower()},
-                {"$inc": {"usdt_balance": -settings.PACK_RECLUTA_PRICE_USDT}},
+        # El cobro es condicional ($gte): si el saldo cambió entre la
+        # lectura y el cobro, no se cobra y cae a beta con aviso.
+        if usdt_cents_of(user) >= pack_price_cents:
+            charged = await db.users.update_one(
+                {"wallet_address": wallet.lower(),
+                 "usdt_balance": {"$gte": pack_price_cents}},
+                {"$inc": {"usdt_balance": -pack_price_cents}},
             )
-            charged_usdt = settings.PACK_RECLUTA_PRICE_USDT
-        else:
+            if charged.modified_count == 1:
+                charged_cents = pack_price_cents
+            else:
+                logger.warning(
+                    "Paquete Recluta: el saldo cambió antes del cobro "
+                    "para %s; reclamo beta", wallet.lower())
+        if charged_cents == 0:
             logger.warning(
                 "Paquete Recluta beta sin cobro para %s "
                 "(saldo USDT %.2f < %.2f; depósitos aún no existen)",
-                wallet.lower(), user.get("usdt_balance", 0),
+                wallet.lower(), cents_to_dollars(usdt_cents_of(user)),
                 settings.PACK_RECLUTA_PRICE_USDT,
             )
 
@@ -507,28 +566,34 @@ async def claim_starter_pack(
         )
         # Si se cobró de verdad, los 15 USDT van a la tesorería
         # (el reclamo beta gratis suma 0).
-        if charged_usdt > 0:
-            await record_safe(db, charged_usdt, "pack_recluta", wallet.lower())
+        if charged_cents > 0:
+            await record_safe(db, charged_cents, "pack_recluta", wallet.lower())
     except Exception:
         # Si algo falló a mitad: devolver el reclamo para no dejar al
-        # usuario marcado sin sus NFTs, y borrar los que sí se crearon.
+        # usuario marcado sin sus NFTs, borrar los que sí se crearon
+        # y DEVOLVER el USDT cobrado.
         await db.users.update_one(
             {"wallet_address": wallet.lower()},
             {"$set": {"starter_pack_claimed": False}},
         )
         if created_ids:
             await db.gladiators.delete_many({"token_id": {"$in": created_ids}})
+        if charged_cents > 0:
+            await db.users.update_one(
+                {"wallet_address": wallet.lower()},
+                {"$inc": {"usdt_balance": charged_cents}},
+            )
         raise
 
     logger.info(
         "market pack/recluta wallet=%s gladiadores=%d tick=+%d "
         "cobrado_usdt=%.2f beta_sin_cobro=%s",
         wallet.lower(), len(gladiators), settings.PACK_RECLUTA_TICK_BONUS,
-        charged_usdt, charged_usdt == 0,
+        cents_to_dollars(charged_cents), charged_cents == 0,
     )
     return {
         "gladiators": gladiators,
         "tick_bonus": settings.PACK_RECLUTA_TICK_BONUS,
-        "charged_usdt": charged_usdt,
-        "beta_no_charge": charged_usdt == 0,
+        "charged_usdt": cents_to_dollars(charged_cents),
+        "beta_no_charge": charged_cents == 0,
     }
