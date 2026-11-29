@@ -150,6 +150,12 @@ async def buy_box(
     price = int(box["price_tick"])
     charged = await charge_tick(db, wallet_l, price)
     if charged is None:
+        # Sin saldo: se suelta la clave para que el reintento no
+        # quede bloqueado para siempre con 409 (antes la clave
+        # quedaba envenenada: solo se soltaba si no había usuario
+        # o si fallaba algo dentro del try).
+        if req.idempotency_key:
+            await _drop_box_intent(db, wallet_l, req.idempotency_key)
         raise HTTPException(
             status_code=400,
             detail=f"Necesitas {price} $TICK para comprar la caja {box['name']}",
