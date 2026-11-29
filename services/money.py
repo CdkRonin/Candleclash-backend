@@ -34,14 +34,19 @@ def usdt_cents_of(user: dict) -> int:
     """Saldo USDT de un documento de usuario, en centavos.
 
     Float legado (dólares) → round(v*100). Entero → ya son
-    centavos. Ausente → 0.
+    centavos. Ausente → 0. Cualquier otro tipo (str, dict, None
+    explícito, bool) → 0: un saldo corrupto nunca debe tumbar
+    una lectura ni interpretarse como dinero (arreglo auditoría
+    run-2: get_status 500 por conversión sin guarda).
     """
     value = (user or {}).get("usdt_balance", 0)
-    if value is None:
+    if value is None or isinstance(value, bool):
         return 0
     if isinstance(value, float):
         return int(round(value * 100))
-    return int(value)
+    if isinstance(value, int):
+        return value
+    return 0
 
 
 def tick_to_usdt_cents(tick_amount: int) -> int:
@@ -79,18 +84,36 @@ async def ensure_usdt_cents(db, wallet: str, user: dict = None) -> dict:
     es entero (centavos) o no existe, no escribe nada. Devuelve
     el documento (con usdt_balance ya en centavos). No falla si
     el usuario no existe: devuelve None.
+
+    Atómico (arreglo auditoría run-2, HIGH ensure-usdt-cents):
+    la conversión se persiste con un $set CONDICIONAL filtrado
+    por el valor float leído. Antes el $set era incondicional
+    (solo wallet) y pisoteaba cualquier $inc concurrente
+    (crédito/debito USDT) entre la lectura y la escritura. Si
+    el condicional no aplica, se relee y se reintenta (3 veces):
+    el saldo concurrente ya convertido se usa tal cual.
     """
     if user is None:
         user = await db.users.find_one({"wallet_address": wallet})
         if not user:
             return None
-    value = user.get("usdt_balance", 0)
-    if isinstance(value, float):
+    for _ in range(3):
+        value = user.get("usdt_balance", 0)
+        if not isinstance(value, float):
+            return user
         cents = int(round(value * 100))
-        await db.users.update_one(
-            {"wallet_address": wallet},
+        res = await db.users.update_one(
+            {"wallet_address": wallet, "usdt_balance": value},
             {"$set": {"usdt_balance": cents}},
         )
-        user = dict(user)
-        user["usdt_balance"] = cents
+        if res.modified_count == 1:
+            user = dict(user)
+            user["usdt_balance"] = cents
+            return user
+        # Otro proceso movió el saldo entre la lectura y el $set:
+        # releer y reintentarlo con el valor fresco.
+        fresh = await db.users.find_one({"wallet_address": wallet})
+        if not fresh:
+            return user
+        user = fresh
     return user
