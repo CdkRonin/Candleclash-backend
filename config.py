@@ -26,11 +26,17 @@ class Settings(BaseSettings):
     # Economía
     TICK_BUY_RATE: float = 10.0     # 1 USDT = 10 $TICK
     TICK_SELL_RATE: float = 0.08    # 10 $TICK = 0.80 USDT
-    # Venta de $TICK (decisión 2026-11-26): el comprado se vende libre,
-    # sin tope; el ganado tiene tope diario y una ventana mensual que
-    # cubre el exceso. Ver services/tick_service.py.
-    TICK_EARNED_DAILY_SELL_CAP: int = 17   # $TICK ganado vendible por día
-    TICK_EARNED_MONTHLY_WINDOW: int = 500  # $TICK ganado extra vendible al mes
+    # Venta de $TICK (decisiones 2026-11-26 / 2026-11-27 / 2026-11-28):
+    # el $TICK SIN CANDADO (comprado o ganado en duelo/coliseo) se
+    # vende libre, sin tope; el $TICK CON CANDADO (farmeado) se vende
+    # con mínimo de 20 $TICK por venta y SIN tope diario de retiro
+    # (decisión 2026-11-28: solo el mínimo; lo que farmeen al día es
+    # su tope). La ventana mensual de 500 sigue siendo un proceso
+    # aparte (POST /api/market/tick/sell-window). Ver
+    # services/tick_service.py.
+    TICK_MIN_SALE: int = 20            # Mínimo $TICK por venta normal
+    TICK_WINDOW_MIN_SALE: int = 10     # Mínimo $TICK por venta con ventana
+    TICK_EARNED_MONTHLY_WINDOW: int = 500  # $TICK con candado extra vendible al mes
     FORGE_ASCEND_COST: int = 50     # $TICK para ascender rareza
     FORGE_FEED_COST: int = 0        # Gratis alimentar (solo NFT sacrificio)
     REBIRTH_COST: int = 100         # $TICK para renacimiento
@@ -62,18 +68,68 @@ class Settings(BaseSettings):
     PACK_RECLUTA_COUNT: int = 5
     PACK_RECLUTA_TICK_BONUS: int = 100
 
+    # Tesorería del juego (economía v2, 2026-11-28): empieza en $0 y
+    # crece con los ingresos del juego (compra de $TICK, pack,
+    # comisiones). Objetivo: ~$80 por usuario (un mes de drenaje
+    # máximo). Ver services/treasury_service.py.
+    TREASURY_FUNDING_TARGET_USDT: float = 8000.0
+
     # Misiones diarias (día UTC, como el resto del servidor).
+    # Economía v2 (2026-11-28): SOLO XP, nada de $TICK.
     # 'verified': True = el servidor comprueba el progreso con sus
-    # propios datos antes de pagar. 'boxes' es False: las cajas
-    # Básica/Escuadrón/Batallón siguen siendo DEMO (no hay endpoint
-    # de cajas), así que no hay nada que verificar en el servidor;
-    # su premio se reclama una vez al día por confianza (beta) y se
-    # verificará cuando las cajas sean reales.
+    # propios datos antes de pagar. 'boxes' ya es verificable: las
+    # cajas son reales (routers/boxes.py) y se cuentan las compras
+    # de hoy en la colección box_purchases.
+    # Premios XP calibrados con la curva del código (80*(nivel**1.35)
+    # por nivel; XP_WIN=40 por victoria en batalla automática):
+    #   battles (ganar 3): 120 XP = 3× XP_WIN (~1.5 niveles en Nv1,
+    #     ~7% de un nivel en Nv10, ~2% en Nv25).
+    #   forge (usar 1 vez): 80 XP = 2× XP_WIN.
+    #   boxes (abrir 1): 40 XP = 1× XP_WIN.
+    # Las 3 juntas dan 240 XP/día ≈ 6 victorias. El XP se acredita
+    # al gladiador que elija el jugador (o al de menor nivel).
     MISSIONS: dict = {
-        "battles": {"label": "Ganar 3 batallas", "target": 3, "reward": 10, "verified": True},
-        "boxes":   {"label": "Abrir 1 caja",     "target": 1, "reward": 5,  "verified": False,
-                    "note": "Beta: las cajas aún son demo; el reclamo es por confianza hasta que las cajas sean reales."},
-        "forge":   {"label": "Usar la Forja",    "target": 1, "reward": 15, "verified": True},
+        "battles": {"label": "Ganar 3 batallas", "target": 3, "reward_xp": 120, "verified": True},
+        "boxes":   {"label": "Abrir 1 caja",     "target": 1, "reward_xp": 40,  "verified": True},
+        "forge":   {"label": "Usar la Forja",    "target": 1, "reward_xp": 80,  "verified": True},
+    }
+
+    # Cajas reales (economía v2, 2026-11-28; precios en $TICK según
+    # modelo-numeros-tick-v2.md: 1 USDT = 10 $TICK). El precio en USD
+    # es solo referencia para la UI. 'gladiators': cuántos NFTs trae;
+    # 'legendary_guaranteed': legendarios con rareza directa;
+    # 'legendary_lineages': None = linaje aleatorio uniforme, o lista
+    # de linajes entre los que se sortea cada legendario garantizado;
+    # 'free_recruits': la compra (primera vez por cuenta) desbloquea
+    # los 2 reclutas gratis del mint.
+    BOXES: dict = {
+        "basica":       {"name": "Básica",    "price_tick": 40,   "price_usd": 4.0,
+                         "gladiators": 1,  "legendary_guaranteed": 0,
+                         "legendary_lineages": None, "free_recruits": False},
+        "escuadron":    {"name": "Escuadrón", "price_tick": 100,  "price_usd": 10.0,
+                         "gladiators": 5,  "legendary_guaranteed": 0,
+                         "legendary_lineages": None, "free_recruits": True},
+        "batallon":     {"name": "Batallón",  "price_tick": 250,  "price_usd": 25.0,
+                         "gladiators": 8,  "legendary_guaranteed": 0,
+                         "legendary_lineages": None, "free_recruits": True},
+        "ballena":      {"name": "Ballena",   "price_tick": 500,  "price_usd": 50.0,
+                         "gladiators": 16, "legendary_guaranteed": 1,
+                         "legendary_lineages": None, "free_recruits": True},
+        "ballena_plus": {"name": "Ballena+",  "price_tick": 1000, "price_usd": 100.0,
+                         "gladiators": 32, "legendary_guaranteed": 2,
+                         "legendary_lineages": ["BTC", "ETH"], "free_recruits": True},
+    }
+    # Orden de tiers (de menor a mayor): la mejor caja del usuario
+    # marca su tope diario de farmeo y solo sube, nunca baja.
+    BOX_TIER_ORDER: list = ["basica", "escuadron", "batallon", "ballena", "ballena_plus"]
+    # Tope diario de farmeo de $TICK CON CANDADO por victoria en
+    # batalla automática gratis, según la mejor caja del usuario
+    # (modelo-numeros-tick-v2.md). Sin caja: 0 (cuenta nueva sin
+    # gladiadores); cuentas existentes con gladiadores pero sin caja:
+    # tope de Básica (5/día) — decisión del coordinador 2026-11-28.
+    FARM_CAP_BY_TIER: dict = {
+        "basica": 5, "escuadron": 8, "batallon": 12,
+        "ballena": 16, "ballena_plus": 20,
     }
 
     # Energía (batallas): tope 10, 1 por batalla, regenera 1 cada 30 min.
