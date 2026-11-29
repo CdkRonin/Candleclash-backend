@@ -9,6 +9,7 @@ import secrets
 from datetime import datetime, timedelta
 from eth_account import Account
 from eth_account.messages import encode_typed_data
+from pymongo.errors import DuplicateKeyError
 from database import get_db
 from config import settings
 
@@ -112,9 +113,14 @@ def verify_signature(wallet_address: str, nonce: str, signature: str,
     del hash firmado. Las firmas EIP-191 viejas ya NO se aceptan.
     """
     typed_data = build_login_typed_data(wallet_address, nonce, issued_at)
-    encoded = encode_typed_data(
-        typed_data["domain"], {"Login": LOGIN_TYPES["Login"]},
-        typed_data["message"])
+    try:
+        encoded = encode_typed_data(
+            typed_data["domain"], {"Login": LOGIN_TYPES["Login"]},
+            typed_data["message"])
+    except Exception:
+        # Wallet con formato inválido u otro dato que eth_account
+        # no puede codificar: no es una firma válida, no un 500.
+        return False
     try:
         recovered = Account.recover_message(encoded, signature=signature)
         return recovered.lower() == wallet_address.lower()
@@ -149,8 +155,33 @@ def decode_jwt(token: str) -> dict:
     return jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
 
 
+def is_valid_wallet(wallet_address) -> bool:
+    """Una dirección de wallet válida: 0x + 40 caracteres hex.
+    Arreglo auditoría run-2 (nonce-unvalidated-wallet): antes
+    cualquier cadena creaba un documento de usuario persistente
+    y /login con basura daba 500 en encode_typed_data."""
+    if not isinstance(wallet_address, str):
+        return False
+    if len(wallet_address) != 42 or not wallet_address.startswith("0x"):
+        return False
+    try:
+        int(wallet_address[2:], 16)
+    except ValueError:
+        return False
+    return True
+
+
 async def get_or_create_user(wallet_address: str) -> dict:
-    """Retorna el usuario existente o crea uno nuevo."""
+    """Retorna el usuario existente o crea uno nuevo.
+
+    El nonce NO se rota en cada llamada (arreglo auditoría run-2,
+    nonce-rotation-denies-login): si el nonce almacenado sigue
+    fresco (ventana de 10 min), se devuelve tal cual — rotarlo en
+    cada GET /nonce permitía a cualquiera invalidar el login de
+    la víctima con una petición sin autenticar. Solo se rota
+    cuando expiró. La rotación atómica al hacer login (una sola
+    vez por firma) sigue intacta.
+    """
     db = get_db()
     wallet = wallet_address.lower()
     user = await db.users.find_one({"wallet_address": wallet})
@@ -185,16 +216,28 @@ async def get_or_create_user(wallet_address: str) -> dict:
             "nonce":          generate_nonce(),
             "nonce_issued_at": login_message_issued_at(),
         }
-        await db.users.insert_one(user)
+        try:
+            await db.users.insert_one(user)
+        except DuplicateKeyError:
+            # Dos creaciones concurrentes de la misma wallet: el
+            # índice único dejó pasar una; releer y seguir con ella.
+            user = await db.users.find_one({"wallet_address": wallet})
     else:
-        # Renovar nonce en cada login para seguridad
-        new_nonce = generate_nonce()
-        new_issued = login_message_issued_at()
-        await db.users.update_one(
-            {"wallet_address": wallet},
-            {"$set": {"last_login": datetime.utcnow(), "nonce": new_nonce,
-                      "nonce_issued_at": new_issued}},
-        )
-        user["nonce"] = new_nonce
-        user["nonce_issued_at"] = new_issued
+        # Renovar el nonce SOLO si expiró; si sigue fresco, la
+        # misma firma sigue siendo válida.
+        if not is_login_message_fresh(user.get("nonce_issued_at")):
+            new_nonce = generate_nonce()
+            new_issued = login_message_issued_at()
+            await db.users.update_one(
+                {"wallet_address": wallet},
+                {"$set": {"last_login": datetime.utcnow(), "nonce": new_nonce,
+                          "nonce_issued_at": new_issued}},
+            )
+            user["nonce"] = new_nonce
+            user["nonce_issued_at"] = new_issued
+        else:
+            await db.users.update_one(
+                {"wallet_address": wallet},
+                {"$set": {"last_login": datetime.utcnow()}},
+            )
     return user
