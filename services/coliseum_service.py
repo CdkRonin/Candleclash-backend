@@ -2,11 +2,17 @@
 Coliseo táctico — CandleClash
 Evento por tabla de posiciones (decisión 2026-11-26): un solo coliseo
 activo a la vez, 24 h de duración, cupo de 50 participantes, entrada
-de 10 $TICK. Cada victoria en duelo táctico (gratis o pagado) mientras
-el jugador está inscrito suma 1 punto. Al cerrar, el pozo (10 $TICK
-por inscrito) pierde el 10% para la casa y el resto se reparte entre
-el top 10 con las fracciones de config.COLISEUM_PRIZE_SHARES (para 50
+de 10 $TICK. Cada victoria en duelo táctico CON ENTRADA mientras el
+jugador está inscrito suma 1 punto (economía v2 2026-11-28: los
+duelos de práctica ya no dan punto). Al cerrar, el pozo (10 $TICK
+por inscrito) pierde el 10% para la casa —que va a la tesorería en
+USDT (pozo × 0.10 × 0.08)— y el resto se reparte entre el top 10
+con las fracciones de config.COLISEUM_PRIZE_SHARES (para 50
 jugadores el pozo de premios es 450 y da 120/80/60/50/40/30/20/20/20/10).
+Los premios se pagan en $TICK SIN CANDADO (tick_unlocked).
+
+La inscripción exige un escuadrón de 3 gladiadores Nv 10+
+(economía v2 2026-11-28).
 
 El cierre se materializa al leer o entrar (sin jobs en segundo plano,
 mismo patrón que la regeneración de energía): se cierra al llenarse
@@ -17,11 +23,12 @@ carrera (users.wins) y luego por fecha de inscripción más temprana.
 
 Atomicidad: el cierre se reclama con find_one_and_update (active →
 closing) para que solo un proceso pague; los premios se acreditan a
-tick_earned con $inc por ganador y quedan marcados como pagados en el
+tick_unlocked con $inc por ganador y quedan marcados como pagados en el
 documento, así que un cierre interrumpido se puede reanudar sin pagar
 dos veces (mismo compromiso que las recompensas del duelo: la ventana
 entre el $inc y la marca es de milisegundos dentro de una petición
-síncrona).
+síncrona). La comisión de la casa se registra en la tesorería una
+sola vez por coliseo (flag house_recorded).
 """
 
 import logging
@@ -31,7 +38,8 @@ from datetime import datetime, timedelta
 from pymongo.errors import DuplicateKeyError
 
 from config import settings
-from services.tick_service import charge_tick, refund_tick
+from services.tick_service import charge_tick, ensure_tick_split, refund_tick
+from services.treasury_service import record_safe
 from database import get_db
 
 logger = logging.getLogger(__name__)
@@ -145,15 +153,17 @@ async def _compute_standings(db, col: dict) -> list:
 async def _pay_standings(db, col: dict):
     """Paga los premios pendientes de la tabla final y los marca como
     pagados en el documento. Idempotente: solo paga los que aún tienen
-    paid=False."""
+    paid=False. Los premios son $TICK SIN CANDADO (economía v2)."""
     standings = col.get("final_standings") or []
     for s in standings:
         if s.get("paid") or not s.get("prize"):
             continue
+        await ensure_tick_split(db, s["wallet"])
         await db.users.update_one(
             {"wallet_address": s["wallet"]},
             {"$inc": {"tick_balance": s["prize"],
-                      "tick_earned": s["prize"]}},
+                      "tick_unlocked": s["prize"],
+                      "tick_bought": s["prize"]}},
         )
         await db.coliseums.update_one(
             {"coliseum_id": col["coliseum_id"],
@@ -164,14 +174,35 @@ async def _pay_standings(db, col: dict):
                     col["coliseum_id"], s["rank"], s["wallet"], s["prize"])
 
 
+async def _record_house_cut(db, col: dict):
+    """Registra la comisión de la casa en la tesorería (10% del pozo
+    en $TICK × 0.08 USDT), UNA sola vez por coliseo (flag
+    house_recorded en el documento). Se llama tanto al cerrar como
+    al reanudar un cierre interrumpido."""
+    if col.get("house_recorded"):
+        return
+    house_tick = int(col.get("house_cut", 0))
+    if house_tick > 0:
+        await record_safe(
+            db, round(house_tick * settings.TICK_SELL_RATE, 2),
+            "coliseum_house", col["coliseum_id"])
+    await db.coliseums.update_one(
+        {"coliseum_id": col["coliseum_id"]},
+        {"$set": {"house_recorded": True}},
+    )
+
+
 async def close_coliseum(db, col: dict, reason: str) -> dict:
     """Cierra un coliseo activo (reclamo atómico active → closing),
-    calcula la tabla final, paga los premios y lo marca cerrado.
+    calcula la tabla final, registra la comisión de la casa en la
+    tesorería, paga los premios y lo marca cerrado.
     Si ya está en 'closing' (un cierre anterior se interrumpió),
     reanuda el pago con la tabla ya guardada. Devuelve el documento
     actualizado (o el que hay, si otro proceso lo cerró primero)."""
     if col.get("status") == "closing":
-        # Reanudar: pagar lo pendiente y finalizar.
+        # Reanudar: registrar la casa si falta, pagar lo pendiente
+        # y finalizar.
+        await _record_house_cut(db, col)
         await _pay_standings(db, col)
         await db.coliseums.update_one(
             {"coliseum_id": col["coliseum_id"], "status": "closing"},
@@ -198,14 +229,15 @@ async def close_coliseum(db, col: dict, reason: str) -> dict:
         return await db.coliseums.find_one(
             {"coliseum_id": col["coliseum_id"]})
     col = await db.coliseums.find_one({"coliseum_id": col["coliseum_id"]})
+    await _record_house_cut(db, col)
     await _pay_standings(db, col)
     await db.coliseums.update_one(
         {"coliseum_id": col["coliseum_id"], "status": "closing"},
         {"$set": {"status": "closed"}},
     )
-    logger.info("coliseo %s cerrado (%s) inscritos=%d pozo=%d premios=%d",
+    logger.info("coliseo %s cerrado (%s) inscritos=%d pozo=%d premios=%d casa=%d",
                 col["coliseum_id"], reason, len(col.get("participants", [])),
-                pot, pool)
+                pot, pool, house)
     return await db.coliseums.find_one({"coliseum_id": col["coliseum_id"]})
 
 
@@ -253,19 +285,39 @@ async def get_or_create_active(db) -> dict:
     return new
 
 
-async def enter_coliseum(db, wallet: str, gladiator_id: str) -> dict:
-    """Inscribe al jugador en el coliseo activo (10 $TICK, ganado
-    primero). La inscripción es atómica: si el coliseo se llenó entre
-    el cobro y la inscripción, se devuelve la entrada. Si al entrar
+async def enter_coliseum(db, wallet: str, gladiator_ids: list = None,
+                         gladiator_id: str = None) -> dict:
+    """Inscribe al jugador en el coliseo activo (10 $TICK, con
+    candado primero). La inscripción exige un escuadrón de 3
+    gladiadores Nv 10+ (economía v2 2026-11-28): los 3 deben
+    pertenecer al jugador, no estar quemados y ser nivel >= 10.
+    La inscripción es atómica: si el coliseo se llenó entre el
+    cobro y la inscripción, se devuelve la entrada. Si al entrar
     se llega a 50 inscritos, el coliseo se cierra en el acto."""
     wallet = wallet.lower()
-    nft = await db.gladiators.find_one({
-        "token_id": gladiator_id,
+    if gladiator_ids is None:
+        if gladiator_id:
+            raise ValueError(
+                "El coliseo exige un escuadrón de 3 gladiadores "
+                "nivel 10+ (gladiator_ids)")
+        raise ValueError(
+            "El coliseo exige un escuadrón de 3 gladiadores "
+            "nivel 10+ (gladiator_ids)")
+    if len(gladiator_ids) != 3 or len(set(gladiator_ids)) != 3:
+        raise ValueError(
+            "El escuadrón del coliseo son 3 gladiadores distintos")
+    docs = await db.gladiators.find({
+        "token_id": {"$in": gladiator_ids},
         "owner_wallet": wallet,
         "is_burned": False,
-    })
-    if not nft:
-        raise ValueError("Gladiador no encontrado o no te pertenece")
+    }).to_list(length=5)
+    if len(docs) != 3:
+        raise ValueError(
+            "Uno o más gladiadores del escuadrón no existen o no te pertenecen")
+    for d in docs:
+        if d.get("level", 1) < 10:
+            raise ValueError(
+                "Los 3 gladiadores del escuadrón deben ser nivel 10 o más")
     col = await get_or_create_active(db)
     if any(p["wallet"] == wallet for p in col.get("participants", [])):
         raise ValueError("Ya estás inscrito en este coliseo")
@@ -276,7 +328,8 @@ async def enter_coliseum(db, wallet: str, gladiator_id: str) -> dict:
         raise ValueError(f"Necesitas {ENTRY_TICK} $TICK para entrar al coliseo")
     participant = {
         "wallet": wallet,
-        "gladiator_id": gladiator_id,
+        "gladiator_id": gladiator_ids[0],
+        "gladiator_ids": list(gladiator_ids),
         "points": 0,
         "wins": 0,
         "entered_at": _now(),
@@ -290,16 +343,16 @@ async def enter_coliseum(db, wallet: str, gladiator_id: str) -> dict:
     )
     if applied.modified_count == 0:
         # Se llenó o se inscribió otro igual al mismo tiempo: devolver.
-        await refund_tick(db, wallet, charged["from_earned"],
-                          charged["from_bought"])
+        await refund_tick(db, wallet, charged["from_locked"],
+                          charged["from_unlocked"])
         fresh = await db.coliseums.find_one(
             {"coliseum_id": col["coliseum_id"]})
         if fresh and any(p["wallet"] == wallet
                          for p in fresh.get("participants", [])):
             raise ValueError("Ya estás inscrito en este coliseo")
         raise ValueError("El coliseo está lleno")
-    logger.info("coliseo %s entrada wallet=%s tick=-10",
-                col["coliseum_id"], wallet)
+    logger.info("coliseo %s entrada wallet=%s tick=-10 escuadron=%s",
+                col["coliseum_id"], wallet, gladiator_ids)
     col = await db.coliseums.find_one({"coliseum_id": col["coliseum_id"]})
     if len(col.get("participants", [])) >= MAX_PLAYERS:
         col = await close_coliseum(db, col, "full")
