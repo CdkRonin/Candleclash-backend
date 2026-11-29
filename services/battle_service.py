@@ -75,12 +75,15 @@ def _crit_mult(stats: dict) -> float:
 
 def _first_attacker(p1: dict, p2: dict) -> tuple:
     """Quién ataca primero en la ronda: mayor vel_ataque; en empate,
-    mayor prioridad (XRP, Nv20); en empate total, el jugador (p1)."""
+    mayor prioridad (XRP, Nv20); en empate total, sorteo (antes el
+    jugador p1 siempre: por debajo de Nv20 ambos stats valen 0 y el
+    jugador pegaba primero en TODAS las rondas — arreglo auditoría
+    run-2, first-strike-below-level-20)."""
     if p1["stats"]["vel_ataque"] != p2["stats"]["vel_ataque"]:
         return (p1, p2) if p1["stats"]["vel_ataque"] > p2["stats"]["vel_ataque"] else (p2, p1)
     if p1["stats"].get("prioridad", 0) != p2["stats"].get("prioridad", 0):
         return (p1, p2) if p1["stats"]["prioridad"] > p2["stats"]["prioridad"] else (p2, p1)
-    return (p1, p2)
+    return (p1, p2) if random.random() < 0.5 else (p2, p1)
 
 
 def _fighter_state(stats: dict, is_p1: bool) -> dict:
@@ -270,8 +273,10 @@ def simulate_battle(attacker: dict, defender: dict) -> tuple[dict, list]:
             return hp_att, hp_dfn
 
         hp_att, hp_dfn = strike(hp_att, hp_dfn, force_crit, dmg_mult)
-        if extra and hp_dfn > 0:
+        if extra and hp_att > 0 and hp_dfn > 0:
             # Segundo golpe: sin habilidad y sin crítico forzado.
+            # El atacante tiene que seguir vivo: el primer golpe
+            # puede matarlo por reflejo (arreglo auditoría run-2).
             hp_att, hp_dfn = strike(hp_att, hp_dfn, False, 1.0)
         return hp_att, hp_dfn
 
@@ -318,13 +323,30 @@ def simulate_battle(attacker: dict, defender: dict) -> tuple[dict, list]:
     }, log
 
 
+def _opponent_power(stats: dict) -> float:
+    """Poder estimado de un gladiador para calibrar al rival:
+    vida × ataque físico (antes solo se miraba la vida y el ataque
+    del rival variaba 0.65–1.18x — arreglo auditoría run-2, LOW
+    opponent-calibration-vida-only)."""
+    return max(1.0, float(stats["vida"]) * max(1.0, float(stats["atq_fisico"])))
+
+
 def generate_opponent(p1_gladiator, p1_stats, oracle_mults):
     """Genera un oponente de poder SIMILAR al jugador: nivel ±5, rareza
-    del pool habitual, y la vida más cercana a la del jugador (dentro
-    del ±30% si se puede). Lo usan la batalla automática y el duelo
-    táctico. Antes este bucle vivía dentro de run_battle; al extraerlo
-    tal cual, la batalla automática no cambia (la cubren los E2E)."""
-    p1_hp = p1_stats["vida"]
+    del pool habitual, renacimientos iguales a los del jugador y
+    poder (vida × ataque) dentro del ±30% si se puede. Lo usan la
+    batalla automática y el duelo táctico. Antes este bucle vivía
+    dentro de run_battle; al extraerlo tal cual, la batalla
+    automática no cambia (la cubren los E2E).
+
+    Renacimientos (arreglo auditoría run-2, HIGH): el rival hereda
+    los renacimientos del jugador; antes siempre era 0 y un jugador
+    con 5 renacimientos (×3.5) ganaba ~99% de las batallas de farmeo.
+    Razas (LOW opponent-calibration): el pool ya no es solo 5 razas
+    de daño — las 15 razas pueden salir, así el rival también puede
+    curar, bloquear o pegar dos veces."""
+    from config import RACE_MODIFIERS
+    p1_power = _opponent_power(p1_stats)
     opp = None
     p2_stats = None
     best_gap = None
@@ -332,16 +354,17 @@ def generate_opponent(p1_gladiator, p1_stats, oracle_mults):
         cand = Gladiator(
             token_id="npc",
             owner_wallet="system",
-            race=random.choice(["Orco", "Dracónido", "Minotauro", "Forjado", "Tiefling"]),
+            race=random.choice(list(RACE_MODIFIERS.keys())),
             lineage=random.choice(list(oracle_mults.keys())),
             rarity=random.choice(_opp_rarity_pool(p1_gladiator.rarity)),
             level=max(1, min(50, p1_gladiator.level + random.randint(-5, 5))),
+            rebirths=p1_gladiator.rebirths,
         )
         cand_stats = cand.compute_stats(oracle_mults)
-        gap = abs(cand_stats["vida"] - p1_hp) / max(1, p1_hp)
+        gap = abs(_opponent_power(cand_stats) - p1_power) / max(1.0, p1_power)
         if best_gap is None or gap < best_gap:
             opp, p2_stats, best_gap = cand, cand_stats, gap
-        if 0.70 <= cand_stats["vida"] / max(1, p1_hp) <= 1.30:
+        if 0.70 <= _opponent_power(cand_stats) / max(1.0, p1_power) <= 1.30:
             opp, p2_stats = cand, cand_stats
             break
     return opp, p2_stats
@@ -368,7 +391,10 @@ async def run_battle(player_wallet: str, gladiator_id: str) -> dict:
     db = get_db()
     oracle_mults = OracleService.get_cached_multipliers()
 
-    # Cargar gladiador del jugador
+    # Cargar gladiador del jugador. Un NFT en venta no pelea: el
+    # anuncio congela su nivel/stats (arreglo auditoría run-2, M17:
+    # si peleara listado, el comprador pagaría por un NFT distinto
+    # al anunciado).
     nft_doc = await db.gladiators.find_one({
         "token_id": gladiator_id,
         "owner_wallet": player_wallet.lower(),
@@ -376,6 +402,9 @@ async def run_battle(player_wallet: str, gladiator_id: str) -> dict:
     })
     if not nft_doc:
         raise ValueError("Gladiador no encontrado o no te pertenece")
+    if nft_doc.get("is_listed"):
+        raise ValueError(
+            "El gladiador está en venta: retíralo del mercado para pelear")
 
     p1_gladiator = Gladiator(**nft_doc)
     p1_stats = p1_gladiator.compute_stats(oracle_mults)
@@ -470,7 +499,11 @@ async def run_battle(player_wallet: str, gladiator_id: str) -> dict:
     })
 
     # XP del gladiador: releer sus valores justo antes de escribir,
-    # para no pisar una forja simultánea con valores viejos.
+    # para no pisar una forja simultánea con valores viejos. Con
+    # reintento (arreglo auditoría run-2, LOW run_battle: antes un
+    # cambio concurrente perdía el XP en silencio y la respuesta
+    # igual decía xp_gained; ahora se reintenta 3 veces y, si no se
+    # aplica, la respuesta dice xp_gained 0 — nunca un XP falso).
     fresh = await db.gladiators.find_one({
         "token_id": gladiator_id,
         "owner_wallet": player_wallet.lower(),
@@ -478,34 +511,49 @@ async def run_battle(player_wallet: str, gladiator_id: str) -> dict:
     })
     new_level = p1_gladiator.level
     new_xp = p1_gladiator.xp
+    xp_applied = False
     if fresh:
-        new_xp = fresh["xp"] + xp_gained
-        new_level = fresh["level"]
-        while new_level < 50 and new_xp >= int(80 * (new_level ** 1.35)):
-            new_xp -= int(80 * (new_level ** 1.35))
-            new_level += 1
-        xp_res = await db.gladiators.update_one(
-            {"token_id": gladiator_id,
-             "owner_wallet": player_wallet.lower(),
-             "is_burned": False,
-             "level": fresh["level"], "xp": fresh["xp"]},
-            {"$set": {"xp": new_xp, "level": new_level,
-                      "updated_at": datetime.utcnow()}},
-        )
-        if xp_res.modified_count == 0:
+        from services.economy_v2 import add_xp
+        for _attempt in range(3):
+            new_level, new_xp = add_xp(fresh["level"], fresh["xp"], xp_gained)
+            xp_res = await db.gladiators.update_one(
+                {"token_id": gladiator_id,
+                 "owner_wallet": player_wallet.lower(),
+                 "is_burned": False,
+                 "level": fresh["level"], "xp": fresh["xp"]},
+                {"$set": {"xp": new_xp, "level": new_level,
+                          "updated_at": datetime.utcnow()}},
+            )
+            if xp_res.modified_count == 1:
+                xp_applied = True
+                break
+            fresh = await db.gladiators.find_one({
+                "token_id": gladiator_id,
+                "owner_wallet": player_wallet.lower(),
+                "is_burned": False,
+            })
+            if not fresh:
+                break
+        if not xp_applied:
             logger.warning(
                 "batalla: no se pudo aplicar el XP al gladiador %s "
-                "(cambio concurrente); recompensas ya acreditadas",
-                gladiator_id,
+                "tras 3 intentos (cambio concurrente); se devuelve "
+                "xp_gained 0", gladiator_id,
             )
+            xp_gained = 0
+            new_level = fresh["level"] if fresh else p1_gladiator.level
+            new_xp = fresh["xp"] if fresh else p1_gladiator.xp
     else:
         logger.warning(
             "batalla: gladiador %s desapareció tras la pelea; "
             "recompensas ya acreditadas", gladiator_id
         )
+        xp_gained = 0
 
     # Guardar batalla: si falla, solo queda en el log; el usuario ya
-    # tiene su resultado y sus recompensas.
+    # tiene su resultado y sus recompensas. Con reintento (arreglo
+    # auditoría run-2, LOW run_battle: sin el documento la victoria
+    # no contaba para la misión diaria ni aparecía en el historial).
     battle_doc = {
         "player_wallet":   player_wallet.lower(),
         "gladiator_id":    gladiator_id,
@@ -522,10 +570,18 @@ async def run_battle(player_wallet: str, gladiator_id: str) -> dict:
         "level_after":     new_level,
         "timestamp":       datetime.utcnow(),
     }
-    try:
-        await db.battles.insert_one(battle_doc)
-    except Exception as e:
-        logger.warning("batalla: no se pudo guardar el documento: %s", e)
+    saved = False
+    last_err = None
+    for _ in range(3):
+        try:
+            await db.battles.insert_one(battle_doc)
+            saved = True
+            break
+        except Exception as e:
+            last_err = e
+    if not saved:
+        logger.error("batalla: no se pudo guardar el documento tras "
+                     "3 intentos: %s", last_err)
 
     logger.info(
         "batalla wallet=%s gladiador=%s resultado=%s tick=+%d xp=+%d",
