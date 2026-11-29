@@ -19,15 +19,22 @@ async def connect_db():
     # compartir token_id (antes solo existía el índice compuesto por
     # owner+token, así que un duplicado entre wallets distintas o por
     # un fallo de inserción no se detectaba). Si ya hubiera duplicados
-    # en los datos, el índice no se crea y queda en el log: no se
-    # borra ningún dato, pero el arranque sigue.
+    # en los datos, el índice no se crea y el ARRANQUE FALLA (arreglo
+    # auditoría run-2, token_id-unique-index-fail-open): antes se
+    # tragaba la excepción y el servidor seguía sin la garantía de
+    # unicidad que todo el código de forja/mercado asume. Con
+    # duplicados reales hay que limpiarlos a mano antes de arrancar.
     try:
         await db.gladiators.create_index("token_id", unique=True)
     except Exception as e:
-        logger.warning(
+        logger.error(
             "No se pudo crear el índice único token_id (¿duplicados "
             "existentes?): %s", e
         )
+        raise RuntimeError(
+            "Índice único token_id no creado: limpia los token_id "
+            "duplicados en gladiators antes de arrancar"
+        ) from e
     await db.market_listings.create_index("status")
     await db.oracle_snapshots.create_index([("symbol", 1), ("timestamp", -1)])
     # Misiones diarias: reclamo único por wallet+misión+día (UTC) y
@@ -56,6 +63,10 @@ async def connect_db():
     # clave por wallet, un solo intento.
     await db.box_idempotency.create_index(
         [("wallet_address", 1), ("idempotency_key", 1)], unique=True)
+    # Idempotencia de compra de $TICK (arreglo auditoría run-2, LOW
+    # tick-buy-no-idempotency): una clave por wallet, un solo intento.
+    await db.tick_buy_idempotency.create_index(
+        [("wallet_address", 1), ("idempotency_key", 1)], unique=True)
     # Libro de pagos del coliseo (arreglo auditoría 3A): un premio
     # por coliseo+wallet, reclamado una sola vez.
     await db.coliseum_payments.create_index(
@@ -64,6 +75,10 @@ async def connect_db():
     await db.treasury.create_index("treasury_id", unique=True)
     await db.treasury_events.create_index(
         [("month", 1), ("created_at", -1)])
+    # Outbox de tesorería (arreglo auditoría run-2, M22/M23):
+    # movimientos que fallaron al registrarse, pendientes de replay.
+    await db.treasury_outbox.create_index("event_id", unique=True)
+    await db.treasury_outbox.create_index("created_at")
     print("✅ MongoDB conectado")
 
 
