@@ -7,6 +7,7 @@ from pymongo import ReturnDocument
 from services.auth_service import (
     generate_nonce, verify_signature, create_jwt,
     decode_jwt, get_or_create_user, build_login_message,
+    is_login_message_fresh, login_message_issued_at,
 )
 from services.energy_service import refresh_energy
 from services.rate_limit import ip_rate_limit, wallet_ip_rate_limit
@@ -63,7 +64,8 @@ async def get_nonce(
     user = await get_or_create_user(wallet)
     return {
         "nonce":   user["nonce"],
-        "message": build_login_message(wallet, user["nonce"]),
+        "message": build_login_message(
+            wallet, user["nonce"], user.get("nonce_issued_at")),
     }
 
 
@@ -88,13 +90,22 @@ async def login(
     db = get_db()
     wallet = req.wallet_address.lower()
 
-    if not verify_signature(wallet, req.nonce, req.signature):
+    user = await db.users.find_one({"wallet_address": wallet})
+    if not user or user.get("nonce") != req.nonce:
+        raise HTTPException(status_code=400, detail="Nonce inválido o ya usado")
+    issued_at = user.get("nonce_issued_at")
+    if not is_login_message_fresh(issued_at):
+        raise HTTPException(
+            status_code=400,
+            detail="Mensaje de login expirado, pide un nonce nuevo")
+    if not verify_signature(wallet, req.nonce, req.signature, issued_at):
         logger.warning("login fallido (firma inválida) wallet=%s", wallet)
         raise HTTPException(status_code=401, detail="Firma inválida")
 
     updated = await db.users.find_one_and_update(
         {"wallet_address": wallet, "nonce": req.nonce},
-        {"$set": {"nonce": generate_nonce()}},
+        {"$set": {"nonce": generate_nonce(),
+                  "nonce_issued_at": login_message_issued_at()}},
         return_document=ReturnDocument.AFTER,
     )
     if not updated:
