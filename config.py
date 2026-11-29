@@ -12,6 +12,11 @@ class Settings(BaseSettings):
     JWT_ALGORITHM: str = "HS256"
     JWT_EXPIRE_MINUTES: int = 60 * 24 * 7  # 7 días
     LOGIN_MESSAGE_MAX_AGE_MINUTES: int = 10  # el mensaje de firma caduca a los 10 min
+    # EIP-712 (arreglo auditoría 2026-11-29): el dominio de firma
+    # tipada del login. chainId 137 = Polygon, la cadena del juego.
+    # Cuando se despliegue el contrato real, su dirección va como
+    # verifyingContract del dominio (ver services/auth_service.py).
+    EIP712_CHAIN_ID: int = 137
 
     # CoinGecko
     COINGECKO_API_KEY: str = ""          # Vacío = free tier (50 req/min)
