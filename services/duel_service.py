@@ -37,8 +37,11 @@ from services.battle_service import (
 )
 from services.energy_service import compute_energy, refresh_energy
 from services.oracle_service import OracleService
-from services.tick_service import charge_tick, ensure_tick_split, refund_tick
-from services.economy_v2 import squad_winner
+from services.tick_service import (
+    charge_tick, ensure_tick_split, refund_tick, today_str,
+    try_credit_farm_win,
+)
+from services.economy_v2 import farm_state_for_user, squad_winner
 from services.treasury_service import record_safe
 from services.coliseum_service import record_win
 from config import ability_for_race, settings
@@ -448,7 +451,11 @@ async def start_duel(player_wallet: str, gladiator_id: str = None,
     igual que la forja). Si no hay saldo, no se crea nada. Si la
     creación falla tras el cobro, la entrada se devuelve.
     Duelo de práctica (paid=False): sigue 1v1 como hoy en
-    mecánica, pero sin $TICK (economía v2: solo XP y trofeos).
+    mecánica; la victoria paga 1 $TICK CON CANDADO igual que la
+    automática, dentro del MISMO tope diario compartido (corrección
+    2026-11-28: la práctica es la forma táctica del duelo 1v1
+    gratis, no un modo aparte). Derrota 0, empate 0. Sigue dando
+    XP + trofeos.
     """
     db = get_db()
     oracle_mults = OracleService.get_cached_multipliers()
@@ -588,10 +595,12 @@ async def _apply_duel_rewards(db, duel: dict) -> dict:
       inscrito (los duelos de práctica ya no dan punto: los puntos
       vienen de duelos con entrada).
     - Duelo de práctica (paid=False): sigue 1v1 como hoy en
-      mecánica, pero SIN $TICK (economía v2, 2026-11-28: el tope
-      diario es el TOTAL de $TICK con candado que se puede ganar
-      al día; el premio viejo de 8–30 $TICK por duelo de práctica
-      lo esquivaba sin límite). Sigue dando XP + trofeos.
+      mecánica. La victoria paga 1 $TICK CON CANDADO, igual que la
+      automática, dentro del MISMO tope diario compartido (mismo
+      contador atómico: try_credit_farm_win). Derrota 0, empate 0.
+      Sigue dando XP + trofeos. Corrección 2026-11-28: la práctica
+      es la forma táctica del duelo 1v1 gratis, no un modo aparte;
+      dejarla en 0 $TICK era un error (la v2 la dejó en 0).
     Cada victoria suma el punto del coliseo en el mismo paso que
     las recompensas, que corre una sola vez por duelo gracias a la
     concurrencia optimista de act_duel: el punto no se acredita
@@ -600,6 +609,12 @@ async def _apply_duel_rewards(db, duel: dict) -> dict:
     rewards = battle_rewards(duel["winner"])
     paid = duel.get("paid", False)
     squad = duel.get("squad")
+    # Farmeo con candado (solo práctica; el duelo con entrada no
+    # farmea: su premio es sin candado). Se rellena en la rama de
+    # práctica; en duelo pagado queda en 0.
+    farm_tick = 0
+    farm_cap_today = 0
+    farm_earned_today = 0
     if paid:
         if duel["winner"] == "p1":
             tick = duel.get("prize_tick", settings.DUEL_WIN_PRIZE_TICK)
@@ -615,12 +630,32 @@ async def _apply_duel_rewards(db, duel: dict) -> dict:
             entry_refunded = 0
         xp_gained = 0  # Los duelos con entrada NO dan XP (2026-11-28).
     else:
-        # Práctica: 0 $TICK (el farmeo con candado tiene tope
-        # diario por tier; la práctica es para XP y trofeos).
+        # Práctica (corrección 2026-11-28): la victoria paga 1
+        # $TICK CON CANDADO igual que la automática, dentro del
+        # MISMO tope diario compartido. Se reutiliza EXACTAMENTE
+        # la misma función/contador atómico que la automática
+        # (farm_state_for_user + try_credit_farm_win): si dos
+        # batallas (automática o táctica) ganan a la vez, solo una
+        # se lleva el último $TICK del tope. Derrota 0, empate 0.
+        # El crédito ya se aplicó aparte (try_credit_farm_win):
+        # NO se suma en el $inc de abajo o se pagaría dos veces.
         tick = 0
         tick_unlocked = 0
         entry_refunded = 0
         xp_gained = rewards["xp"]
+        if duel["winner"] == "p1":
+            await ensure_tick_split(db, wallet)
+            user_doc = await db.users.find_one(
+                {"wallet_address": wallet})
+            glad_count = await db.gladiators.count_documents(
+                {"owner_wallet": wallet, "is_burned": False})
+            farm = farm_state_for_user(
+                user_doc or {}, today_str(), glad_count)
+            farm_cap_today = farm["farm_cap_today"]
+            farm_earned_today = farm["farm_earned_today"]
+            farm_credited, farm_earned_today = await try_credit_farm_win(
+                db, wallet, farm_cap_today)
+            farm_tick = 1 if farm_credited else 0
     # El premio del duelo pagado es SIN CANDADO; la devolución
     # del empate va a los cubos de los que salió. La práctica no
     # da $TICK (economía v2: tope diario de farmeo).
@@ -689,10 +724,15 @@ async def _apply_duel_rewards(db, duel: dict) -> dict:
             )
     summary = {
         # tick_reward es el $TICK neto acreditado: en duelo pagado es
-        # el premio (18, sin candado) o la devolución del empate (10),
-        # no el premio de batalla de 8–30 (que se sustituye, no se suma).
-        "tick_reward": tick + entry_refunded,
+        # el premio (18, sin candado) o la devolución del empate (10);
+        # en práctica es el farmeo con candado (1 si quedaba tope, 0
+        # si no). No es el premio de batalla de 8–30 (que se
+        # sustituye, no se suma).
+        "tick_reward": tick + entry_refunded + farm_tick,
+        "tick_locked_earned": farm_tick,
         "tick_unlocked": tick_unlocked,
+        "farm_cap_today": farm_cap_today,
+        "farm_earned_today": farm_earned_today,
         "xp_gained": xp_gained,
         "trophies_delta": rewards["trophies"],
         "level_after": new_level,
@@ -716,7 +756,10 @@ async def _apply_duel_rewards(db, duel: dict) -> dict:
             "mode": "duel",
             "result": {"winner": duel["winner"]},
             "log": duel["log"],
-            "tick_reward": tick + entry_refunded,
+            "tick_reward": tick + entry_refunded + farm_tick,
+            "tick_locked_earned": farm_tick,
+            "farm_cap_today": farm_cap_today,
+            "farm_earned_today": farm_earned_today,
             "xp_gained": xp_gained,
             "level_after": new_level,
             "timestamp": datetime.utcnow(),
