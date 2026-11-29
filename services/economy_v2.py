@@ -12,8 +12,10 @@ Decisiones 2026-11-28 (modelo-numeros-tick-v2.md, aprobado por Yordi):
   diario por tier, retiro mínimo 20 sin tope diario) y SIN CANDADO
   (ganado en duelo/coliseo, retirable sin límite).
 - Tasas sin cambio: 1 USDT = 10 $TICK; 10 $TICK = 0.80 USDT.
-- Victoria en automática gratis = 1 $TICK con candado, solo por
-  las primeras N victorias del día según la mejor caja. Derrota 0,
+- Victoria en duelo 1v1 gratis (automática o táctica, la práctica
+  es la forma táctica del mismo duelo) = 1 $TICK con candado, solo
+  por las primeras N victorias del día según la mejor caja, con el
+  contador diario COMPARTIDO entre las dos formas. Derrota 0,
   empate 0. Misiones solo XP.
 """
 
