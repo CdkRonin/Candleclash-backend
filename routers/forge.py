@@ -6,6 +6,7 @@ from pymongo import ReturnDocument
 from typing import List
 from routers.auth import get_current_user
 from services.rate_limit import wallet_rate_limit
+from services.kill_switch import require_value_routes
 from services.tick_service import charge_tick, ensure_tick_split, split_tick
 from database import get_db
 from config import settings
@@ -55,7 +56,8 @@ async def _burn_one(db, wallet: str, token_id: str, extra: dict = None):
     simultánea ya se lo llevó o cambió su estado. Sin esta condición
     en la escritura, dos forjas simultáneas podían gastar el mismo
     sacrificio dos veces."""
-    filt = {"token_id": token_id, "owner_wallet": wallet, "is_burned": False}
+    filt = {"token_id": token_id, "owner_wallet": wallet, "is_burned": False,
+            "is_listed": False}
     if extra:
         filt.update(extra)
     return await db.gladiators.find_one_and_update(
@@ -89,6 +91,7 @@ async def ascend(
     req: AscendRequest,
     wallet: str = Depends(get_current_user),
     _limit=Depends(wallet_rate_limit(20, 60, "forge")),
+    _guard=Depends(require_value_routes),
 ):
     """Funde 4 NFTs idénticos para subir rareza. Cuesta 50 $TICK.
 
@@ -190,6 +193,7 @@ async def feed(
     req: FeedRequest,
     wallet: str = Depends(get_current_user),
     _limit=Depends(wallet_rate_limit(20, 60, "forge")),
+    _guard=Depends(require_value_routes),
 ):
     """Sacrifica NFTs como alimento para dar XP al gladiador principal.
     Quemar el alimento y subir el nivel son escrituras condicionales
@@ -207,6 +211,7 @@ async def feed(
         "token_id": {"$in": all_ids},
         "owner_wallet": wallet,
         "is_burned": False,
+        "is_listed": False,
     }).to_list(length=10)
 
     if len(nfts) != len(all_ids):
@@ -246,7 +251,8 @@ async def feed(
 
     main_res = await db.gladiators.update_one(
         {"token_id": req.main_id, "owner_wallet": wallet,
-         "is_burned": False, "level": main["level"], "xp": main["xp"]},
+         "is_burned": False, "is_listed": False,
+         "level": main["level"], "xp": main["xp"]},
         {"$set": {"xp": new_xp, "level": new_level,
                   "updated_at": datetime.utcnow()}},
     )
@@ -269,6 +275,7 @@ async def rebirth(
     req: RebirthRequest,
     wallet: str = Depends(get_current_user),
     _limit=Depends(wallet_rate_limit(20, 60, "forge")),
+    _guard=Depends(require_value_routes),
 ):
     """Renacimiento: NFT nivel 50 sacrifica clon idéntico nivel 50. Vuelve a Lv1 con +50% stats.
     Igual que ascend: quemar, renacer y cobrar son pasos condicionales
@@ -285,6 +292,7 @@ async def rebirth(
         "token_id": {"$in": [req.main_id, req.sacrifice_id]},
         "owner_wallet": wallet,
         "is_burned": False,
+        "is_listed": False,
     }).to_list(length=5)
 
     if len(nfts) != 2:
@@ -314,7 +322,8 @@ async def rebirth(
     # 2) Renacer el principal, revalidando nivel y renacimientos.
     main_res = await db.gladiators.update_one(
         {"token_id": req.main_id, "owner_wallet": wallet,
-         "is_burned": False, "level": 50, "rebirths": main.get("rebirths", 0)},
+         "is_burned": False, "is_listed": False,
+         "level": 50, "rebirths": main.get("rebirths", 0)},
         {"$set": {"level": 1, "xp": 0, "rebirths": new_rebirths,
                   "updated_at": datetime.utcnow()}},
     )
