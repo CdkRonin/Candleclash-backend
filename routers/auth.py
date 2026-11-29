@@ -52,11 +52,18 @@ async def get_nonce(
     """
     Paso 1 del login: el frontend pide un nonce para firmar con MetaMask.
     Límite: 10/min por wallet+IP.
+
+    La dirección se pasa a minúsculas ANTES de armar el mensaje: /login
+    la pasa a minúsculas antes de verificar la firma, así que si /nonce
+    usara la dirección tal cual llega (p. ej. con checksum, mayúsculas
+    y minúsculas mezcladas), el usuario firmaría un mensaje y el
+    servidor verificaría otro distinto → "Firma inválida".
     """
-    user = await get_or_create_user(wallet_address)
+    wallet = wallet_address.lower()
+    user = await get_or_create_user(wallet)
     return {
         "nonce":   user["nonce"],
-        "message": build_login_message(wallet_address, user["nonce"]),
+        "message": build_login_message(wallet, user["nonce"]),
     }
 
 
