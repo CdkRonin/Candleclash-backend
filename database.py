@@ -52,6 +52,14 @@ async def connect_db():
         [("wallet_address", 1), ("date", 1)])
     await db.box_purchases.create_index(
         [("wallet_address", 1), ("created_at", -1)])
+    # Idempotencia de compra de cajas (arreglo auditoría 3A): una
+    # clave por wallet, un solo intento.
+    await db.box_idempotency.create_index(
+        [("wallet_address", 1), ("idempotency_key", 1)], unique=True)
+    # Libro de pagos del coliseo (arreglo auditoría 3A): un premio
+    # por coliseo+wallet, reclamado una sola vez.
+    await db.coliseum_payments.create_index(
+        [("coliseum_id", 1), ("wallet", 1)], unique=True)
     # Tesorería (economía v2): un solo documento + eventos por mes.
     await db.treasury.create_index("treasury_id", unique=True)
     await db.treasury_events.create_index(
