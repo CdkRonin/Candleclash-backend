@@ -137,7 +137,13 @@ class Gladiator(BaseModel):
             "prioridad":    apply(base.prioridad,     "prioridad",     lineage_attr == "prioridad"),
             "critico":      apply(base.critico,       "critico",       lineage_attr == "critico"),
             "prob_critico": apply_prob(base.prob_critico, "prob_critico", 0.80),
-            "reflejo":      apply(base.reflejo,       "reflejo",       lineage_attr == "reflejo"),
+            # reflejo es un PORCENTAJE (reflected = dmg * reflejo / 100):
+            # sin tope, el multiplicador total (rareza*nivel*renacimiento)
+            # lo llevaba a 558-670 en Lv50 Legendario r5 (44.5% del daño
+            # devuelto). Tope 15% como los demás stats de porcentaje
+            # (arreglo auditoría run-2, HIGH reflejo-unbounded).
+            "reflejo":      min(apply(base.reflejo, "reflejo",
+                                      lineage_attr == "reflejo"), 15),
             "prob_reflejo": apply_prob(base.prob_reflejo, "prob_reflejo", 0.60),
             "atq_magico":   apply(base.atq_magico,   "atq_magico",   lineage_attr == "atq_magico"),
             "def_magica":   apply(base.def_magica,    "def_magica",    lineage_attr == "def_magica"),
