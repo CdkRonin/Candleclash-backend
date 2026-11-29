@@ -11,6 +11,7 @@ los 15 como respaldo.
 
 import asyncio
 import json
+import math
 import httpx
 from datetime import datetime
 from database import get_db
@@ -215,8 +216,17 @@ class OracleService:
 
     @staticmethod
     def _as_number(value):
-        """Devuelve el valor solo si es un número real; None en caso contrario."""
+        """Devuelve el valor solo si es un número real finito; None en caso contrario.
+
+        Arreglo auditoría run-2 NV (oracle NaN): NaN/inf pasaban como
+        números y calculate_multiplier(nan) devolvía 1.2 por el clamp,
+        sobrescribiendo el último multiplicador bueno y persistiendo
+        NaN. Un no finito se trata como dato ausente: refresh()
+        conserva el último valor bueno de ese cripto.
+        """
         if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        if not math.isfinite(value):
             return None
         return value
 
@@ -231,6 +241,12 @@ class OracleService:
         # división — antes rompía todo el refresco con TypeError.
         if isinstance(change_24h, bool) or not isinstance(change_24h, (int, float)):
             raise ValueError(f"change_24h inválido para calcular multiplicador: {change_24h!r}")
+        # Defensa en profundidad (arreglo NV oracle NaN): un NaN/inf
+        # nunca debe llegar aquí (refresh() lo filtra en _as_number),
+        # pero si llega, que falle explícito en vez de devolver 1.2
+        # por el clamp (min(0.20, nan) == 0.20 en CPython).
+        if not math.isfinite(change_24h):
+            raise ValueError(f"change_24h no finito para calcular multiplicador: {change_24h!r}")
         raw_bonus = (change_24h / 100) * sensitivity
         clamped = max(-0.20, min(0.20, raw_bonus))
         return round(1.0 + clamped, 4)
@@ -318,7 +334,19 @@ class OracleService:
                       f"se conserva multiplicador {kept}")
                 continue
 
-            mult = OracleService.calculate_multiplier(change, cfg["sensitivity"])
+            try:
+                mult = OracleService.calculate_multiplier(change, cfg["sensitivity"])
+            except ValueError:
+                # Defensa en profundidad (arreglo NV oracle NaN): un
+                # cambio no finito que se colara hasta aquí no tumba
+                # el refresco; se conserva el último bueno como si no
+                # hubiera dato.
+                kept = previous.get(symbol, 1.0)
+                new_multipliers[symbol] = kept
+                skipped.append(symbol)
+                print(f"[Oracle] ⚠ {symbol}: cambio 24h no válido, "
+                      f"se conserva multiplicador {kept}")
+                continue
             new_multipliers[symbol] = mult
 
             docs.append({
