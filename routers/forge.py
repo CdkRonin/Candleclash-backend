@@ -99,6 +99,12 @@ async def ascend(
     """
     if len(req.sacrifice_ids) != 3:
         raise HTTPException(status_code=400, detail="Se requieren exactamente 3 sacrificios")
+    # IDs repetidos (arreglo auditoría 3A): el mismo NFT no puede
+    # ser principal y sacrificio, ni sacrificarse dos veces.
+    if len(set(req.sacrifice_ids)) != 3:
+        raise HTTPException(status_code=400, detail="Los sacrificios no pueden repetirse")
+    if req.main_id in req.sacrifice_ids:
+        raise HTTPException(status_code=400, detail="El gladiador principal no puede ser sacrificio")
     db = get_db()
 
     user = await db.users.find_one({"wallet_address": wallet})
@@ -190,6 +196,10 @@ async def feed(
     con rollback, igual que en ascend."""
     if not req.food_ids or len(req.food_ids) > 4:
         raise HTTPException(status_code=400, detail="1–4 NFTs de alimento")
+    if len(set(req.food_ids)) != len(req.food_ids):
+        raise HTTPException(status_code=400, detail="Los alimentos no pueden repetirse")
+    if req.main_id in req.food_ids:
+        raise HTTPException(status_code=400, detail="El gladiador principal no puede ser alimento")
 
     db = get_db()
     all_ids = [req.main_id] + req.food_ids
@@ -262,7 +272,10 @@ async def rebirth(
 ):
     """Renacimiento: NFT nivel 50 sacrifica clon idéntico nivel 50. Vuelve a Lv1 con +50% stats.
     Igual que ascend: quemar, renacer y cobrar son pasos condicionales
-    con rollback; el cobro va al final."""
+    con rollback; el cobro va al final. El clon no puede ser el
+    principal (arreglo auditoría 3A)."""
+    if req.main_id == req.sacrifice_id:
+        raise HTTPException(status_code=400, detail="El clon no puede ser el gladiador principal")
     db = get_db()
     user = await db.users.find_one({"wallet_address": wallet})
     if not user or user.get("tick_balance", 0) < settings.REBIRTH_COST:
