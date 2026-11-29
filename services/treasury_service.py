@@ -36,7 +36,10 @@ borra el evento, y record() lanza (el llamador decide). Así
 saldo y eventos no quedan divergentes.
 
 `record_safe` es la vía que usan los routers/servicios: nunca
-rompe la operación principal si la tesorería falla.
+rompe la operación principal si la tesorería falla. `record_or_queue`
+es la vía NUEVA (arreglo auditoría run-2, M22/M23): si el registro
+falla, el movimiento se encola en `treasury_outbox` y se reintenta
+en el próximo get_status, en vez de perderse en silencio.
 """
 
 import logging
@@ -136,6 +139,81 @@ async def record_safe(db, delta_cents: int, reason: str, ref: str):
         return None
 
 
+def _safe_int(value) -> int:
+    """Entero seguro para valores que salen de Mongo: int → tal cual,
+    float → int, resto (str, dict, None, bool) → 0. Nunca lanza
+    (arreglo auditoría run-2, get-status-unguarded-int-conversion)."""
+    if value is None or isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    return 0
+
+
+async def record_or_queue(db, delta_cents: int, reason: str, ref: str):
+    """Como record_safe, pero si el registro falla, el movimiento se
+    ENCOLA en `treasury_outbox` para reintentarlo en el próximo
+    get_status (arreglo auditoría run-2, M22/M23: antes un fallo de
+    tesorería tras acreditar al usuario se tragaba en silencio y el
+    libro quedaba corto para siempre — p. ej. una venta de $TICK sin
+    su egreso registrado). Devuelve el saldo o None."""
+    result = await record_safe(db, delta_cents, reason, ref)
+    if result is not None:
+        return result
+    try:
+        await db.treasury_outbox.insert_one({
+            "event_id": uuid.uuid4().hex,
+            "delta_cents": int(delta_cents),
+            "reason": reason,
+            "ref": ref,
+            "attempts": 0,
+            "created_at": datetime.utcnow(),
+        })
+        logger.warning("tesorería: movimiento %s %s (%d centavos) "
+                       "encolado en outbox", reason, ref, delta_cents)
+    except Exception as e:
+        logger.error("tesorería: no se pudo encolar %s %s: %s",
+                     reason, ref, e)
+    return None
+
+
+async def replay_treasury_outbox(db, limit: int = 50) -> int:
+    """Reintenta los movimientos encolados en el outbox (los que
+    fallaron al registrarse). Devuelve cuántos se aplicaron. Un
+    movimiento que sigue fallando queda encolado con attempts+1;
+    no hay TTL: borrar registros contables sería perder historia."""
+    replayed = 0
+    try:
+        docs = await db.treasury_outbox.find().sort(
+            "created_at", 1).to_list(length=limit)
+    except Exception as e:
+        logger.warning("tesorería: no se pudo leer el outbox: %s", e)
+        return 0
+    for doc in docs:
+        try:
+            await record(db, doc["delta_cents"], doc["reason"], doc["ref"])
+        except Exception:
+            await db.treasury_outbox.update_one(
+                {"event_id": doc["event_id"]},
+                {"$inc": {"attempts": 1}},
+            )
+            continue
+        await db.treasury_outbox.delete_one(
+            {"event_id": doc["event_id"]})
+        replayed += 1
+    return replayed
+
+
+async def treasury_outbox_pending(db) -> int:
+    """Cuántos movimientos siguen pendientes en el outbox."""
+    try:
+        return await db.treasury_outbox.count_documents({})
+    except Exception:
+        return 0
+
+
 async def get_status(db) -> dict:
     """Estado de la tesorería para GET /api/treasury/status.
 
@@ -147,30 +225,58 @@ async def get_status(db) -> dict:
     (contrato de API estable); el almacenamiento interno es en
     centavos. `value_routes_enabled` dice si el kill-switch deja
     pasar las rutas de valor (para que el frontend lo lea).
+
+    Arreglo auditoría run-2 (M22/M23/M24): al leer se reintenta el
+    outbox (best-effort) y se reporta cuántos movimientos siguen
+    pendientes; las sumas se hacen con agregaciones $group en el
+    servidor (antes se traían TODOS los usuarios y TODOS los
+    eventos del mes a Python); los eventos huérfanos
+    (balance_after None: el proceso murió entre insertar el evento
+    y mover el saldo) NO cuentan en los flujos del mes.
     """
+    try:
+        await replay_treasury_outbox(db)
+    except Exception as e:
+        logger.warning("tesorería: no se pudo reintentar el outbox: %s", e)
     doc = await db.treasury.find_one({"treasury_id": TREASURY_ID})
     usdt_balance_cents = usdt_cents_of(doc) if doc else 0
     tick_locked = 0
     tick_unlocked = 0
-    async for u in db.users.find(
-            {}, {"tick_locked": 1, "tick_unlocked": 1}):
-        tick_locked += int(u.get("tick_locked") or 0)
-        tick_unlocked += int(u.get("tick_unlocked") or 0)
+    try:
+        async for row in db.users.aggregate([{
+            "$group": {
+                "_id": None,
+                "tick_locked": {"$sum": {"$ifNull": ["$tick_locked", 0]}},
+                "tick_unlocked": {"$sum": {"$ifNull": ["$tick_unlocked", 0]}},
+            }}]):
+            tick_locked = _safe_int(row.get("tick_locked"))
+            tick_unlocked = _safe_int(row.get("tick_unlocked"))
+    except Exception as e:
+        logger.warning("tesorería: no se pudo agregar el $TICK: %s", e)
     month = _month_str()
     monthly_in_cents = 0
     monthly_out_cents = 0
-    cursor = db.treasury_events.find(
-        {"month": month}, {"delta_cents": 1, "delta_usdt": 1})
-    async for ev in cursor:
-        if ev.get("delta_cents") is not None:
-            delta = int(ev["delta_cents"])
-        else:
-            # Evento legado (delta_usdt en dólares, float).
-            delta = int(round(float(ev.get("delta_usdt", 0.0)) * 100))
-        if delta > 0:
-            monthly_in_cents += delta
-        else:
-            monthly_out_cents += -delta
+    try:
+        pipeline = [
+            {"$match": {"month": month, "balance_after": {"$ne": None}}},
+            {"$addFields": {"_delta_c": {"$ifNull": [
+                "$delta_cents",
+                {"$multiply": [{"$ifNull": ["$delta_usdt", 0]}, 100]},
+            ]}}},
+            {"$group": {
+                "_id": None,
+                "in_cents": {"$sum": {"$cond": [
+                    {"$gt": ["$_delta_c", 0]}, "$_delta_c", 0]}},
+                "out_cents": {"$sum": {"$cond": [
+                    {"$lt": ["$_delta_c", 0]},
+                    {"$multiply": ["$_delta_c", -1]}, 0]}},
+            }},
+        ]
+        async for row in db.treasury_events.aggregate(pipeline):
+            monthly_in_cents = _safe_int(row.get("in_cents"))
+            monthly_out_cents = _safe_int(row.get("out_cents"))
+    except Exception as e:
+        logger.warning("tesorería: no se pudo agregar los eventos: %s", e)
     return {
         "usdt_balance": cents_to_dollars(usdt_balance_cents),
         "tick_locked_circulating": tick_locked,
@@ -179,5 +285,6 @@ async def get_status(db) -> dict:
         "funding_target_usdt": FUNDING_TARGET_USDT,
         "monthly_in_usdt": cents_to_dollars(monthly_in_cents),
         "monthly_out_usdt": cents_to_dollars(monthly_out_cents),
+        "treasury_outbox_pending": await treasury_outbox_pending(db),
         "value_routes_enabled": value_routes_enabled(),
     }
