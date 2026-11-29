@@ -3,7 +3,12 @@
 Cubre los 5 HIGH, los 25 MEDIUM y los 5 LOW confirmados en
 ~/security-audit-skill/candleclash-backend/run-2/findings.json
 (53 registros: 35 confirmados, 16 needs_validation, 2 rechazados).
-Los 16 needs_validation NO se arreglan ni se prueban aquí.
+De los 16 needs_validation, 2 confirmados se arreglan aquí (NV1
+energía, NV2 oráculo NaN). El 3º confirmado (SECRET_KEY débil) queda
+SOLO en parche sin aplicar
+(~/security-audit-skill/candleclash-backend/run-2/fix-nv1-secret-key.patch):
+aplicarlo con una clave corta en Render tumbaría el servidor. Los
+otros 13 needs_validation NO se tocan.
 
 HIGH:
   H1 ensure-usdt-cents: la migración float→centavos ya no pisa un
@@ -1085,3 +1090,256 @@ def test_m7_connect_db_falla_sin_indice_token_id(db, monkeypatch):
             run(database.connect_db())
     finally:
         database.client, database.db = old_client, old_db
+
+
+# ── NV1: refresh_energy no resucita energía gastada ────────────────────────
+
+def test_nv1_refresh_energy_no_resucita_energia_gastada(db):
+    """Interleave determinista (repro del verificador nv-energy-stale-set):
+    refresh_energy lee energía=1 y se queda esperando; una batalla gasta
+    la energía (1→0); el $set condicional ya no la resucita y refresh
+    devuelve el estado fresco (0). Sin el arreglo, la energía volvía a 1
+    y un segundo $inc (segunda pelea con 1 energía inicial) pasaba."""
+    import asyncio
+    import services.energy_service as e
+
+    run(db.users.insert_one({
+        "wallet_address": "0xabc", "energy": 1,
+        "energy_updated_at": datetime.utcnow(),
+    }))
+
+    class FindOneDelayer:
+        """Retrasa a nivel de clase el primer find_one tras armarse:
+        devuelve el doc viejo solo después de que el competidor gastó
+        la energía (mongomock devuelve una colección nueva por acceso,
+        así que parchear una instancia no intercepta nada)."""
+
+        def __init__(self, coll_cls):
+            self.coll_cls = coll_cls
+            self.orig = coll_cls.find_one
+            self.armed = False
+            self.returned = asyncio.Event()
+            self.inc_done = asyncio.Event()
+
+        def arm(self):
+            self.armed = True
+            self.returned = asyncio.Event()
+            self.inc_done = asyncio.Event()
+
+        async def patched(self, coll_self, *a, **k):
+            doc = await self.orig(coll_self, *a, **k)
+            if self.armed:
+                self.armed = False
+                self.returned.set()
+                await self.inc_done.wait()
+            return doc
+
+        def install(self):
+            delayer = self
+
+            async def wrapper(coll_self, *a, **k):
+                return await delayer.patched(coll_self, *a, **k)
+
+            self.coll_cls.find_one = wrapper
+
+        def uninstall(self):
+            self.coll_cls.find_one = self.orig
+
+    async def battle_inc():
+        res = await db.users.update_one(
+            {"wallet_address": "0xabc", "energy": {"$gte": 1}},
+            {"$inc": {"energy": -1}},
+        )
+        return res.modified_count
+
+    async def scenario():
+        delayer = FindOneDelayer(type(db.users))
+        delayer.install()
+        try:
+            delayer.arm()
+
+            async def competitor():
+                await delayer.returned.wait()
+                n = await battle_inc()
+                assert n == 1, "el competidor debe gastar la energía"
+                delayer.inc_done.set()
+
+            refresh_task = asyncio.create_task(e.refresh_energy(db, "0xabc"))
+            comp_task = asyncio.create_task(competitor())
+            state = await asyncio.gather(refresh_task, comp_task)
+            return state[0]
+        finally:
+            delayer.uninstall()
+
+    returned = run(scenario())
+    # refresh_energy devuelve el estado FRESCO (0), no el viejo (1).
+    assert returned["energy"] == 0
+    stored = run(db.users.find_one({"wallet_address": "0xabc"}))
+    assert stored["energy"] == 0
+    # Y no hay segunda pelea con la energía resucitada.
+    assert run(battle_inc()) == 0
+    stored = run(db.users.find_one({"wallet_address": "0xabc"}))
+    assert stored["energy"] == 0
+
+
+def test_nv1_refresh_energy_regenera_normal_sin_carrera(db):
+    """Control: sin carrera, la regeneración se persiste como antes
+    (5 + 3 intervalos de 30 min = 8)."""
+    import services.energy_service as e
+    run(db.users.insert_one({
+        "wallet_address": "0xabc", "energy": 5,
+        "energy_updated_at": datetime.utcnow() - timedelta(minutes=90),
+    }))
+    state = run(e.refresh_energy(db, "0xabc"))
+    assert state["energy"] == 8
+    user = run(db.users.find_one({"wallet_address": "0xabc"}))
+    assert user["energy"] == 8
+
+
+def test_nv1_refresh_energy_usuario_sin_campo_energia(db):
+    """Usuario viejo sin campo energy: empieza lleno y el campo se
+    crea (el $set condicional no aplica sin valor leído)."""
+    import services.energy_service as e
+    run(db.users.insert_one({"wallet_address": "0xabc"}))
+    state = run(e.refresh_energy(db, "0xabc"))
+    assert state["energy"] == 10
+    user = run(db.users.find_one({"wallet_address": "0xabc"}))
+    assert user["energy"] == 10
+
+
+# ── NV2: NaN del oráculo no sobrescribe el último valor bueno ─────────────
+
+def test_nv2_as_number_rechaza_no_finitos():
+    import services.oracle_service as o
+    assert o.OracleService._as_number(float("nan")) is None
+    assert o.OracleService._as_number(float("inf")) is None
+    assert o.OracleService._as_number(float("-inf")) is None
+    assert o.OracleService._as_number(1.5) == 1.5
+    assert o.OracleService._as_number(0) == 0
+    assert o.OracleService._as_number(-3) == -3
+    assert o.OracleService._as_number(True) is None
+    assert o.OracleService._as_number("1.5") is None
+    assert o.OracleService._as_number(None) is None
+
+
+def test_nv2_calculate_multiplier_rechaza_no_finito():
+    import services.oracle_service as o
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            o.OracleService.calculate_multiplier(bad, 0.5)
+    # Controles: el clamp y el cálculo normal no cambian.
+    assert o.OracleService.calculate_multiplier(6.0, 0.5) == 1.03
+    assert o.OracleService.calculate_multiplier(-100.0, 0.5) == 0.8
+
+
+def test_nv2_fetch_binance_nan_llega_como_nan(db, monkeypatch):
+    """El feed puede traer priceChangePercent='NaN' (float('NaN') no
+    lanza): _fetch_binance lo devuelve tal cual; es _as_number quien
+    lo filtra en refresh()."""
+    import math
+    import services.oracle_service as o
+    _fake_http(monkeypatch, o, [
+        {"symbol": "BTCUSDT", "priceChangePercent": "NaN",
+         "lastPrice": "60000"},
+        {"symbol": "ETHUSDT", "priceChangePercent": "1.5",
+         "lastPrice": "3000"},
+    ])
+    out = run(o.OracleService._fetch_binance("https://api.binance.com"))
+    assert math.isnan(out["BTC"]["change_24h"])
+    assert out["ETH"]["change_24h"] == 1.5
+
+
+def test_nv2_refresh_con_nan_conserva_ultimo_bueno(db, monkeypatch):
+    """Repro del verificador nv-oracle-nan (sin red): BTC con cambio
+    NaN conserva su último multiplicador bueno (1.03) y no deja
+    ningún snapshot con NaN; ETH se actualiza normal. Sin el arreglo,
+    BTC quedaba en 1.2 y se persistía change_24h=nan."""
+    import math
+    import services.oracle_service as o
+    from config import CRYPTO_ATTRIBUTE_MAP
+    run(db.oracle_current.insert_many([
+        {"symbol": "BTC", "multiplier": 1.03},
+        {"symbol": "ETH", "multiplier": 1.01},
+    ]))
+
+    async def fake_fetch():
+        prices = {s: {"price": 100.0, "change_24h": 1.0}
+                  for s in CRYPTO_ATTRIBUTE_MAP}
+        prices["BTC"] = {"price": 60000.0, "change_24h": float("nan")}
+        return prices
+
+    monkeypatch.setattr(o.OracleService, "fetch_prices",
+                        staticmethod(fake_fetch))
+    monkeypatch.setattr(o, "get_db", lambda: db)
+    old_cache, old_update = o._oracle_cache, o._last_update
+    o._oracle_cache = {"BTC": 1.03, "ETH": 1.01}
+    o._last_update = None
+    try:
+        run(o.OracleService.refresh())
+        result_cache = dict(o._oracle_cache)
+    finally:
+        o._oracle_cache, o._last_update = old_cache, old_update
+    assert result_cache["BTC"] == 1.03
+    expected_eth = o.OracleService.calculate_multiplier(
+        1.0, CRYPTO_ATTRIBUTE_MAP["ETH"]["sensitivity"])
+    assert result_cache["ETH"] == expected_eth
+    snaps = run(db.oracle_snapshots.find({}).to_list(length=20))
+    assert not any(math.isnan(s.get("change_24h", 0)) for s in snaps)
+    assert not any(s["symbol"] == "BTC" for s in snaps)
+    current = run(db.oracle_current.find_one({"symbol": "BTC"}))
+    assert current["multiplier"] == 1.03
+
+
+def test_nv2_refresh_no_tumba_si_calculate_multiplier_falla(db, monkeypatch):
+    """Defensa en profundidad: si calculate_multiplier levanta
+    ValueError, refresh() conserva el último bueno de ese cripto y
+    sigue con los demás (no tumba el loop ni resetea a 1.0)."""
+    import services.oracle_service as o
+    from config import CRYPTO_ATTRIBUTE_MAP
+    run(db.oracle_current.insert_many([
+        {"symbol": "BTC", "multiplier": 1.03},
+        {"symbol": "ETH", "multiplier": 1.01},
+    ]))
+
+    async def fake_fetch():
+        prices = {s: {"price": 100.0, "change_24h": 1.0}
+                  for s in CRYPTO_ATTRIBUTE_MAP}
+        prices["BTC"] = {"price": 60000.0, "change_24h": 2.0}
+        return prices
+
+    orig_calc = o.OracleService.calculate_multiplier
+
+    def calc_con_fallo(change, sens):
+        if change == 2.0:
+            raise ValueError("cambio no finito")
+        return orig_calc(change, sens)
+
+    monkeypatch.setattr(o.OracleService, "fetch_prices",
+                        staticmethod(fake_fetch))
+    monkeypatch.setattr(o.OracleService, "calculate_multiplier",
+                        staticmethod(calc_con_fallo))
+    monkeypatch.setattr(o, "get_db", lambda: db)
+    old_cache, old_update = o._oracle_cache, o._last_update
+    o._oracle_cache = {"BTC": 1.03, "ETH": 1.01}
+    o._last_update = None
+    try:
+        run(o.OracleService.refresh())
+        result_cache = dict(o._oracle_cache)
+    finally:
+        o._oracle_cache, o._last_update = old_cache, old_update
+    assert result_cache["BTC"] == 1.03
+    expected_eth = orig_calc(1.0, CRYPTO_ATTRIBUTE_MAP["ETH"]["sensitivity"])
+    assert result_cache["ETH"] == expected_eth
+
+
+def test_nv2_last_good_no_resirve_nan_almacenado(db):
+    """Un multiplicador NaN ya persistido en oracle_current no se
+    vuelve a servir como bueno tras un reinicio."""
+    import services.oracle_service as o
+    run(db.oracle_current.insert_one(
+        {"symbol": "BTC", "multiplier": float("nan")}))
+    run(db.oracle_current.insert_one(
+        {"symbol": "ETH", "multiplier": 1.01}))
+    good = run(o.OracleService._last_good_multipliers(db))
+    assert "BTC" not in good
+    assert good["ETH"] == 1.01
