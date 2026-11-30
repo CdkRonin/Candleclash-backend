@@ -239,6 +239,20 @@ def test_h2_pack_beta_tick_no_vendible(client, db):
     assert doc["tick_beta_locked"] == 100
 
 
+def test_pack_recluta_todos_nivel_1(client, db):
+    """Decisión de Yordi 2026-11-29: ningún personaje comprado nace
+    por encima de nivel 1 (antes el primero del Recluta nacía en
+    Lv25). El P2P sí conserva el nivel con el que se vende."""
+    run(db.users.insert_one(make_user(usdt_balance=0)))
+    r = client.post("/api/market/packs/recluta")
+    assert r.status_code == 200, r.text
+    assert len(r.json()["gladiators"]) == 5
+    assert all(g["level"] == 1 for g in r.json()["gladiators"])
+    docs = run(db.gladiators.find({"owner_wallet": "0xabc"}).to_list(length=10))
+    assert len(docs) == 5
+    assert all(d["level"] == 1 for d in docs)
+
+
 def test_h2_pack_cobrado_no_marca_beta(client, db):
     """Si el pack se cobra (saldo suficiente), el bono es $TICK
     normal y se vende sin restricción."""
