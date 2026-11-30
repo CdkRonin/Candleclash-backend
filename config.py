@@ -179,6 +179,22 @@ if not settings.SECRET_KEY or settings.SECRET_KEY == "change-this-in-production"
         "(variable de entorno o .env). El valor de ejemplo "
         "'change-this-in-production' no se permite."
     )
+# Arreglo auditoría run-2 (config:fail-fast-no-secret-strength-check):
+# una clave corta o de diccionario es tan insegura como la de ejemplo:
+# HS256 con una clave de 1 carácter se rompe por fuerza bruta y un
+# JWT firmado con ella se falsifica. Exigir al menos 32 caracteres
+# (generar con secrets.token_hex(32)) y rechazar las débiles conocidas.
+# ¡ANTES DE APLICAR ESTE PARCHE!: confirmar que la SECRET_KEY
+# desplegada en Render tiene ≥32 caracteres; si es corta, rotarla
+# primero — con este parche el servidor NO arranca con una clave corta.
+if len(settings.SECRET_KEY) < 32 or settings.SECRET_KEY.lower() in (
+    "secret", "password", "12345678",
+):
+    raise RuntimeError(
+        "SECRET_KEY demasiado débil: debe tener al menos 32 caracteres "
+        "(genera una con secrets.token_hex(32)) y no ser una clave "
+        "conocida. Rota la clave desplegada antes de aplicar este cambio."
+    )
 if not settings.MONGODB_URL or settings.MONGODB_URL == "mongodb+srv://user:pass@cluster.mongodb.net":
     raise RuntimeError(
         "MONGODB_URL no válida: configura la URL real de MongoDB Atlas "
