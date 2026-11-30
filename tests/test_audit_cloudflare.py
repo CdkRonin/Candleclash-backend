@@ -20,7 +20,7 @@ import sys
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
-os.environ.setdefault("SECRET_KEY", "test-secret-key-for-cloudflare-audit")
+os.environ.setdefault("SECRET_KEY", "test-secret-key-for-cloudflare-audit0123456789")
 os.environ.setdefault("MONGODB_URL", "mongodb://localhost:27017/candleclash-test")
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
