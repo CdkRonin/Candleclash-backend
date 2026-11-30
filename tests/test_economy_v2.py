@@ -15,7 +15,7 @@ import random
 import sys
 from datetime import datetime, timedelta
 
-os.environ.setdefault("SECRET_KEY", "test-secret-key-for-economy-v2")
+os.environ.setdefault("SECRET_KEY", "test-secret-key-for-economy-v20123456789")
 os.environ.setdefault("MONGODB_URL", "mongodb://localhost:27017/candleclash-test")
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
