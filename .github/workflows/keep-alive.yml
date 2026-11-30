@@ -1,0 +1,17 @@
+name: Keep alive
+
+# El plan gratis de Render duerme el servicio tras ~15 min sin uso y la
+# primera petición tarda ~50 s en despertar (por eso el login se sentía
+# lento). Este ping cada 10 min lo mantiene despierto. No es monitoreo:
+# si el ping falla no se manda correo de fallo (|| true).
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Despertar Candleclash-backend
+        run: curl -fsS --max-time 120 https://candleclash-backend-o1df.onrender.com/ || true
