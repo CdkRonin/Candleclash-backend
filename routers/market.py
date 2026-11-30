@@ -679,7 +679,7 @@ async def claim_starter_pack(
                 race=race,
                 lineage=lineage,
                 rarity=rarity,
-                level=25 if i == 0 else 1,  # el primero nace en Lv25
+                level=1,  # todos nacen en Lv1 (decisión de Yordi 2026-11-29)
                 xp=0,
                 rebirths=0,
             )
