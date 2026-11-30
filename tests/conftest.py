@@ -5,5 +5,5 @@ en memoria (mongomock-motor), nunca Atlas.
 """
 import os
 
-os.environ.setdefault("SECRET_KEY", "test-secret-key-for-ci")
+os.environ.setdefault("SECRET_KEY", "test-secret-key-for-ci0123456789")
 os.environ.setdefault("MONGODB_URL", "mongodb://localhost:27017/candleclash-test")
