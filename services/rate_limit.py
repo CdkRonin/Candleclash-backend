@@ -39,6 +39,18 @@ _MAX_BUCKETS = 5000
 
 
 def _client_ip(request: Request) -> str:
+    # Auditoría 2026-12-08 (rate-limit-xff-spoof): antes se tomaba el
+    # PRIMER elemento de X-Forwarded-For, que lo escribe el propio
+    # cliente: rotando ese valor se saltaba el límite por IP por
+    # completo (verificado en vivo: 35 logins con XFF rotativo y
+    # ningún 429, mientras que con XFF fijo el 429 llegaba al 31º).
+    # Cloudflare (delante de Render) SOBRESCRIBE CF-Connecting-IP con
+    # la IP real del cliente, así que esa cabecera no se puede
+    # falsificar a través de Cloudflare y es la fuente fiable. Sin
+    # ella (desarrollo local), se mantiene el comportamiento anterior.
+    cf_ip = request.headers.get("cf-connecting-ip")
+    if cf_ip:
+        return cf_ip.strip()
     xff = request.headers.get("x-forwarded-for")
     if xff:
         return xff.split(",")[0].strip()
