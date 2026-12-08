@@ -46,11 +46,28 @@ def serialize_gladiator(doc: dict, oracle_mults: dict) -> dict:
 
 def sanitize_name(raw: Optional[str]) -> Optional[str]:
     """Nombre del creador: sin espacios de más, como mucho 20
-    caracteres; vacío o ausente → None."""
+    caracteres; vacío o ausente → None.
+
+    Auditoría 2026-12-08 (stored-xss-nombre): el nombre es dato de
+    usuario que el frontend muestra, y un sumidero (el historial de
+    batallas, renderLobby) lo interpolaba sin escapar en innerHTML.
+    El límite de 20 caracteres hoy impide un payload completo, pero
+    eso es frágil: si el límite sube, el XSS almacenado queda
+    abierto. Defensa en profundidad: se rechazan los caracteres
+    que forman etiquetas o rompen atributos (< > " ') y los de
+    control. El frontend además escapa el nombre al mostrarlo."""
     if not raw:
         return None
     name = raw.strip()[:20].strip()
-    return name or None
+    if not name:
+        return None
+    if any(c in '<>"\'' for c in name) or any(ord(c) < 32 for c in name):
+        raise HTTPException(
+            status_code=400,
+            detail="El nombre no puede contener < > \" ' ni caracteres "
+                   "de control",
+        )
+    return name
 
 
 @router.post("/mint")
