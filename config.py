@@ -158,6 +158,13 @@ class Settings(BaseSettings):
         "http://localhost:8080",
     ]
 
+    # Documentación OpenAPI (/docs, /redoc, /openapi.json).
+    # Auditoría 2026-12-08 (docs-publicos): estaba abierta en
+    # producción. Apagada por defecto; activar solo donde haga falta
+    # con ENABLE_API_DOCS=true (nunca en producción salvo para
+    # depurar, y volver a apagar después).
+    ENABLE_API_DOCS: bool = False
+
     class Config:
         env_file = ".env"
 
