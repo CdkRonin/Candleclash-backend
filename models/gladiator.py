@@ -13,6 +13,15 @@ class Rarity(str, Enum):
     LEGENDARIO = "Legendario"
 
 
+# Factor global de ataque (balance 2026-12-07): las peleas terminaban
+# en ~5 golpes por peleador. Con 0.70 el daño baja ~30% (normal ~252
+# a ~176 en Lv1 Oro) y la pelea dura ~40% más (4.6 a 6.3 rondas).
+# Se aplica en compute_stats, así vale para gladiadores viejos y
+# nuevos, para la batalla automática y el duelo, y el ATQ que se
+# muestra en el juego es el mismo que pega.
+ATK_BALANCE_FACTOR = 0.70
+
+
 class GladiatorStats(BaseModel):
     """Stats base del gladiador (sin multiplicadores de cripto ni nivel)."""
     vida:          int = 500
@@ -115,6 +124,8 @@ class Gladiator(BaseModel):
             if not unlocked(stat):
                 return 0
             computed = round(val * race_mult(stat) * total)
+            if stat in ("atq_fisico", "atq_magico"):
+                computed = round(computed * ATK_BALANCE_FACTOR)
             if is_lineage_attr:
                 computed = round(computed * oracle_mult)
             return max(1, computed)
