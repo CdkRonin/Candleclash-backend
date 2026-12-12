@@ -1,17 +1,33 @@
 name: Keep alive
 
 # El plan gratis de Render duerme el servicio tras ~15 min sin uso y la
-# primera petición tarda ~50 s en despertar (por eso el login se sentía
-# lento). Este ping cada 10 min lo mantiene despierto. No es monitoreo:
-# si el ping falla no se manda correo de fallo (|| true).
+# primera petición tarda ~30-50 s en despertar (por eso la página se
+# sentía lenta). GitHub estrangula los cron frecuentes: el anterior
+# '*/10 * * * *' corría cada 8-17 h (verificado 2026-12-11), así que
+# cada corrida de este workflow hace ping en bucle cada 10 min durante
+# ~5 h 45 min. Horario 06:00/12:00/18:00 hora de México (UTC-6) =
+# 12:00/18:00/00:00 UTC; de madrugada el backend duerme para no pasar
+# las 750 h/mes gratis de Render. La capa principal es un cron en la VM
+# de Ronin (ping cada 10 min 06:00-24:00 MX); esto es respaldo.
+# No es monitoreo: si un ping falla no se manda correo de fallo (|| true).
 on:
   schedule:
-    - cron: '*/10 * * * *'
+    - cron: '0 12,18,0 * * *'
   workflow_dispatch:
+
+concurrency:
+  group: keep-alive
+  cancel-in-progress: false
 
 jobs:
   ping:
     runs-on: ubuntu-latest
+    timeout-minutes: 355
     steps:
-      - name: Despertar Candleclash-backend
-        run: curl -fsS --max-time 120 https://candleclash-backend-o1df.onrender.com/ || true
+      - name: Despertar y mantener despierto Candleclash-backend
+        run: |
+          for i in $(seq 1 35); do
+            curl -fsS --max-time 120 https://candleclash-backend-o1df.onrender.com/ || true
+            echo "ping $i $(date -u +%H:%M:%SZ)"
+            if [ "$i" -lt 35 ]; then sleep 600; fi
+          done
